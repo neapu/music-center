@@ -1,0 +1,413 @@
+# Music Center API 接口文档
+
+本文档描述 `music-center` 后端服务对外提供的所有 HTTP 接口，包括音乐管理（上传、查询、修改、删除）、封面/歌词独立上传与删除，以及系统与健康检查接口。
+
+> 机器可读规范见同目录下的 [openapi.yaml](./openapi.yaml)（OpenAPI 3.1.0）。
+
+---
+
+## 目录
+
+- [1. 基础信息与通用约定](#1-基础信息与通用约定)
+- [2. 数据模型](#2-数据模型)
+- [3. 错误处理与状态码](#3-错误处理与状态码)
+- [4. 音乐管理接口](#4-音乐管理接口)
+  - [4.1 查询全部音乐列表](#41-查询全部音乐列表)
+  - [4.2 查询单首音乐详情](#42-查询单首音乐详情)
+  - [4.3 上传音乐（二进制流）](#43-上传音乐二进制流)
+  - [4.4 修改音乐元数据](#44-修改音乐元数据)
+  - [4.5 删除音乐](#45-删除音乐)
+- [5. 封面与歌词管理接口](#5-封面与歌词管理接口)
+  - [5.1 上传/替换音乐封面](#51-上传替换音乐封面)
+  - [5.2 删除音乐封面](#52-删除音乐封面)
+  - [5.3 上传/替换音乐歌词](#53-上传替换音乐歌词)
+  - [5.4 删除音乐歌词](#54-删除音乐歌词)
+- [6. 系统与健康检查接口](#6-系统与健康检查接口)
+  - [6.1 健康检查](#61-健康检查)
+  - [6.2 获取系统信息](#62-获取系统信息)
+
+---
+
+## 1. 基础信息与通用约定
+
+- **默认服务地址**：`http://localhost:3000`（可通过环境变量 `PORT` 配置）
+- **API 前缀**：`/api/v1`
+- **数据编码**：
+  - 音乐、封面、歌词上传接口的请求体为原始二进制流（`application/octet-stream`）；其余请求体与所有响应体均为 `application/json; charset=utf-8`。
+  - 所有接口直接返回业务对象或数组，不套外层 `{ code, data }` 包装；发生错误时统一返回 `{ "error": "<错误信息>" }`。
+- **文件存储规则**（`STORAGE_PATH` 默认为 `~/.local/music-center`）：
+  - **音频文件**：`<STORAGE_PATH>/music/<musicHash>.<ext>`（上传时前端需传 `hash`，后端做 SHA-256 校验）。
+  - **封面文件**：`<STORAGE_PATH>/cover/<fileHash>.<ext>`（后端按封面内容自动计算 SHA-256 命名，支持多首歌复用同一封面）。
+  - **歌词文件**：`<STORAGE_PATH>/lyrics/<fileHash>.<ext>`（后端按歌词内容自动计算 SHA-256 命名，默认扩展名 `lrc`）。
+  - **数据库**：`<STORAGE_PATH>/music.db`（SQLite WAL 模式），`cover` 和 `lrc` 字段存储对应的**文件名**（不含目录路径）。
+  - **引用计数清理**：替换/删除封面、歌词或删除音乐时，仅当该封面/歌词文件不再被曲库中任何其他音乐引用时才会从磁盘删除。
+  - 本服务不提供下载接口，也不在服务端做列表筛选过滤（前端拿到全量列表后自行筛选）。
+- **Hash 规范**：
+  - 音乐 `hash` 为音频文件内容的 **SHA-256** 十六进制摘要（64 位 `[0-9a-fA-F]`），服务端会自动去空白并转小写。
+- **扩展名规范**：
+  - `ext` 允许带或不带前导 `.`（如 `mp3` 或 `.JPG`），服务端会自动去除前导 `.` 并统一转为小写，仅允许 1~16 位字母数字（`/^[a-z0-9]{1,16}$/i`）。
+
+---
+
+## 2. 数据模型
+
+### `MusicInfo`
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `hash` | `string` | 是 | 音频文件 SHA-256 哈希值（64 位小写十六进制），全局唯一主键，不可修改 |
+| `ext` | `string` | 是 | 音频文件扩展名（不含 `.`，小写，如 `mp3`、`flac`），与磁盘文件名 `<hash>.<ext>` 绑定，不可修改 |
+| `title` | `string` | 是 | 歌曲标题（非空字符串） |
+| `artist` | `string` | 否 | 歌手 / 艺术家；未设置或清空时响应中不包含该字段 |
+| `album` | `string` | 否 | 专辑名称；未设置或清空时响应中不包含该字段 |
+| `duration` | `number` | 是 | 音频时长（秒，非负浮点数，如 `215.4`） |
+| `bitrate` | `number` | 是 | 音频比特率（kbps，非负数值，如 `320`、`1411`） |
+| `cover` | `string` | 否 | 封面文件名（位于 `cover/` 目录，如 `<fileHash>.jpg`）；未上传时响应中不包含该字段 |
+| `lrc` | `string` | 否 | 歌词文件名（位于 `lyrics/` 目录，如 `<fileHash>.lrc`）；未上传时响应中不包含该字段 |
+
+### `ErrorResponse`
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `error` | `string` | 是 | 人类可读的错误描述信息 |
+
+---
+
+## 3. 错误处理与状态码
+
+| HTTP 状态码 | 含义 | 常见触发场景 |
+| --- | --- | --- |
+| `200 OK` | 请求成功 | 查询、修改、删除、上传/删除封面与歌词、健康检查、系统信息 |
+| `201 Created` | 资源创建成功 | 音乐上传并校验落盘成功 |
+| `400 Bad Request` | 请求参数或内容不合法 | 缺少必填 Query 参数、hash/ext 格式非法、空上传流、SHA-256 校验不匹配、非法 JSON、在 `PATCH` 中尝试修改 `hash`/`ext`/`cover`/`lrc` |
+| `404 Not Found` | 资源不存在 | 查询、修改、删除或上传封面/歌词时指定的音乐 `hash` 不存在 |
+| `409 Conflict` | 资源冲突 | 上传的音乐 `hash` 在数据库中已存在（拒绝重复上传） |
+| `500 Internal Server Error` | 服务器内部错误 | 未预期的磁盘 I/O 或数据库错误 |
+
+错误响应示例：
+
+```json
+{
+  "error": "SHA-256 hash mismatch: expected <expected_hash>, got <actual_hash>"
+}
+```
+
+---
+
+## 4. 音乐管理接口
+
+### 4.1 查询全部音乐列表
+
+获取当前曲库中的所有音乐元数据，按上传时间倒序排列（最新上传在前）。
+
+- **URL**：`GET /api/v1/music`
+- **请求参数**：无
+
+#### 响应（`200 OK`）
+
+```json
+[
+  {
+    "hash": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+    "ext": "flac",
+    "title": "夜曲",
+    "artist": "周杰伦",
+    "album": "十一月的萧邦",
+    "duration": 226.5,
+    "bitrate": 1411,
+    "cover": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.jpg",
+    "lrc": "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3.lrc"
+  },
+  {
+    "hash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "ext": "mp3",
+    "title": "晴天",
+    "duration": 269,
+    "bitrate": 320
+  }
+]
+```
+
+#### 调用示例
+
+```bash
+curl -s http://localhost:3000/api/v1/music
+```
+
+---
+
+### 4.2 查询单首音乐详情
+
+根据 `hash` 获取单首音乐的元数据。
+
+- **URL**：`GET /api/v1/music/:hash`
+
+#### Path 参数
+
+| 参数 | 类型 | 必填 | 校验规则 | 说明 |
+| --- | --- | --- | --- | --- |
+| `hash` | `string` | 是 | 64 位十六进制 SHA-256 | 音乐唯一哈希 |
+
+#### 响应
+
+- **`200 OK`**：返回单个 `MusicInfo` 对象
+- **`400 Bad Request`**：`hash` 格式非法
+- **`404 Not Found`**：对应音乐不存在
+
+---
+
+### 4.3 上传音乐（二进制流）
+
+以原始二进制流形式上传音频文件，基础元数据通过 URL Query 参数传递。封面和歌词不在此接口上传，上传音乐成功后再调用专用封面/歌词接口。
+
+服务端边接收数据流边计算 SHA-256 并写入临时文件，传输完成后校验哈希是否与前端传入的 `hash` 一致：
+- 校验通过：原子重命名为 `<STORAGE_PATH>/music/<hash>.<ext>` 并写入数据库，返回 `201`。
+- 校验失败 / 空流 / 传输中断：立即删除临时文件，返回 `400`。
+- 若 `hash` 已存在：直接返回 `409 Conflict`，拒绝重复上传。
+
+- **URL**：`POST /api/v1/music`
+- **请求头**：`Content-Type: application/octet-stream`
+- **请求体**：音频文件的原始二进制字节流（不可为空）
+
+#### Query 参数
+
+| 参数 | 类型 | 必填 | 校验规则 | 说明 |
+| --- | --- | --- | --- | --- |
+| `hash` | `string` | 是 | 64 位十六进制字符串 | 前端预先计算的音频文件 SHA-256 哈希 |
+| `ext` | `string` | 是 | 1~16 位字母数字（可带前导 `.`） | 音频文件扩展名，如 `mp3`、`flac`、`m4a` |
+| `title` | `string` | 是 | 去除首尾空白后非空 | 歌曲标题 |
+| `duration` | `number` | 是 | 有限非负数字（`>= 0`） | 音频时长（秒） |
+| `bitrate` | `number` | 是 | 有限非负数字（`>= 0`） | 音频比特率（kbps） |
+| `artist` | `string` | 否 | 字符串 | 歌手 |
+| `album` | `string` | 否 | 字符串 | 专辑 |
+
+#### 响应
+
+- **`201 Created`**：返回创建成功的 `MusicInfo`
+- **`400 Bad Request`**：参数缺失/非法、空流或 SHA-256 不匹配
+- **`409 Conflict`**：该 `hash` 对应的音乐已存在
+
+```json
+{
+  "hash": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+  "ext": "mp3",
+  "title": "夜曲",
+  "artist": "周杰伦",
+  "album": "十一月的萧邦",
+  "duration": 226.5,
+  "bitrate": 320
+}
+```
+
+#### 调用示例（cURL）
+
+```bash
+HASH=$(sha256sum song.mp3 | awk '{print $1}')
+
+curl -X POST \
+  "http://localhost:3000/api/v1/music?hash=${HASH}&ext=mp3&title=%E5%A4%9C%E6%9B%B2&artist=%E5%91%A8%E6%9D%B0%E4%BC%A6&duration=226.5&bitrate=320" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @song.mp3
+```
+
+---
+
+### 4.4 修改音乐元数据
+
+局部更新指定音乐的基础元数据（仅更新请求体中传入的字段，未传入的字段保持不变）。
+
+- **URL**：`PATCH /api/v1/music/:hash`
+- **请求头**：`Content-Type: application/json`
+
+#### Path 参数
+
+| 参数 | 类型 | 必填 | 校验规则 | 说明 |
+| --- | --- | --- | --- | --- |
+| `hash` | `string` | 是 | 64 位十六进制 SHA-256 | 音乐唯一哈希 |
+
+#### Body 参数（JSON 对象）
+
+| 字段 | 类型 | 必填 | 校验规则 | 说明 |
+| --- | --- | --- | --- | --- |
+| `title` | `string` | 否 | 去除首尾空白后非空 | 新歌曲标题 |
+| `artist` | `string \| null` | 否 | 字符串或 `null` | 新歌手；传 `null` 清空该字段 |
+| `album` | `string \| null` | 否 | 字符串或 `null` | 新专辑；传 `null` 清空该字段 |
+| `duration` | `number` | 否 | 有限非负数字（`>= 0`） | 新时长（秒） |
+| `bitrate` | `number` | 否 | 有限非负数字（`>= 0`） | 新比特率（kbps） |
+
+> **注意**：`hash`、`ext` 不可修改；`cover` 与 `lrc` 请使用第 5 节的专用上传/删除接口管理，在 `PATCH` 中传入这些字段会返回 `400 Bad Request`。
+
+#### 响应
+
+- **`200 OK`**：返回更新后的完整 `MusicInfo`
+- **`400 Bad Request`**：参数非法、包含不可修改字段或 `cover`/`lrc`
+- **`404 Not Found`**：对应音乐不存在
+
+#### 调用示例
+
+```bash
+curl -X PATCH \
+  http://localhost:3000/api/v1/music/b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9 \
+  -H "Content-Type: application/json" \
+  -d '{"title": "夜曲 (Remastered)", "artist": null}'
+```
+
+---
+
+### 4.5 删除音乐
+
+从数据库中删除音乐记录，删除磁盘上的音频文件 `<STORAGE_PATH>/music/<hash>.<ext>`，并在关联的封面/歌词文件不再被其他音乐引用时一并清理。
+
+- **URL**：`DELETE /api/v1/music/:hash`
+
+#### 响应
+
+- **`200 OK`**：`{ "deleted": true, "hash": "<hash>" }`
+- **`400 Bad Request`**：`hash` 格式非法
+- **`404 Not Found`**：对应音乐不存在
+
+---
+
+## 5. 封面与歌词管理接口
+
+### 5.1 上传/替换音乐封面
+
+以原始二进制流上传封面图片，无需前端传 hash。服务端流式计算封面文件的 SHA-256，将其保存到 `<STORAGE_PATH>/cover/<fileHash>.<ext>`，并在数据库中将音乐的 `cover` 字段更新为 `<fileHash>.<ext>`。
+
+- 若内容相同的封面文件已存在，直接复用该文件（多首歌可共享同一张专辑封面）。
+- 若该音乐原本已有其他封面且旧封面不再被其他音乐引用，服务端会自动删除旧封面文件。
+
+- **URL**：`PUT /api/v1/music/:hash/cover`
+- **请求头**：`Content-Type: application/octet-stream`
+- **请求体**：封面图片原始二进制流（不可为空）
+
+#### Path / Query 参数
+
+| 参数 | 位置 | 类型 | 必填 | 校验规则 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `hash` | path | `string` | 是 | 64 位十六进制 SHA-256 | 目标音乐的哈希 |
+| `ext` | query | `string` | 是 | 1~16 位字母数字（可带前导 `.`） | 图片扩展名，如 `jpg`、`png`、`webp` |
+
+#### 响应
+
+- **`200 OK`**：返回更新后的完整 `MusicInfo`（其中 `cover` 为 `<fileHash>.<ext>`）
+- **`400 Bad Request`**：`hash`/`ext` 非法、缺少 `ext` 或上传流为空
+- **`404 Not Found`**：目标音乐不存在
+
+#### 调用示例
+
+```bash
+curl -X PUT \
+  "http://localhost:3000/api/v1/music/b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9/cover?ext=jpg" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @cover.jpg
+```
+
+---
+
+### 5.2 删除音乐封面
+
+清除指定音乐的封面关联（`cover` 置空）；若原封面文件不再被其他音乐引用，同步从 `<STORAGE_PATH>/cover/` 删除。
+
+- **URL**：`DELETE /api/v1/music/:hash/cover`
+
+#### 响应
+
+- **`200 OK`**：返回更新后的完整 `MusicInfo`（不再包含 `cover` 字段）
+- **`400 Bad Request`**：`hash` 格式非法
+- **`404 Not Found`**：目标音乐不存在
+
+---
+
+### 5.3 上传/替换音乐歌词
+
+以原始二进制流上传歌词文件，无需前端传 hash。服务端流式计算歌词文件的 SHA-256，保存到 `<STORAGE_PATH>/lyrics/<fileHash>.<ext>`（默认 `ext` 为 `lrc`），并在数据库中将音乐的 `lrc` 字段更新为 `<fileHash>.<ext>`。
+
+- 若内容相同的歌词文件已存在则直接复用；替换时若旧歌词文件无其他引用则自动删除。
+
+- **URL**：`PUT /api/v1/music/:hash/lyrics`
+- **请求头**：`Content-Type: application/octet-stream`
+- **请求体**：歌词文件原始二进制流（不可为空）
+
+#### Path / Query 参数
+
+| 参数 | 位置 | 类型 | 必填 | 校验规则 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `hash` | path | `string` | 是 | 64 位十六进制 SHA-256 | 目标音乐的哈希 |
+| `ext` | query | `string` | 否 | 1~16 位字母数字（默认 `lrc`） | 歌词文件扩展名，如 `lrc`、`txt` |
+
+#### 响应
+
+- **`200 OK`**：返回更新后的完整 `MusicInfo`（其中 `lrc` 为 `<fileHash>.<ext>`）
+- **`400 Bad Request`**：`hash`/`ext` 非法或上传流为空
+- **`404 Not Found`**：目标音乐不存在
+
+#### 调用示例
+
+```bash
+curl -X PUT \
+  "http://localhost:3000/api/v1/music/b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9/lyrics" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @song.lrc
+```
+
+---
+
+### 5.4 删除音乐歌词
+
+清除指定音乐的歌词关联（`lrc` 置空）；若原歌词文件不再被其他音乐引用，同步从 `<STORAGE_PATH>/lyrics/` 删除。
+
+- **URL**：`DELETE /api/v1/music/:hash/lyrics`
+
+#### 响应
+
+- **`200 OK`**：返回更新后的完整 `MusicInfo`（不再包含 `lrc` 字段）
+- **`400 Bad Request`**：`hash` 格式非法
+- **`404 Not Found`**：目标音乐不存在
+
+---
+
+## 6. 系统与健康检查接口
+
+### 6.1 健康检查
+
+检查服务存活状态及运行时长。
+
+- **URL**：`GET /api/v1/health`
+
+#### 响应（`200 OK`）
+
+```json
+{
+  "status": "ok",
+  "uptime": 123.456,
+  "timestamp": "2026-12-12T14:15:00.000Z"
+}
+```
+
+---
+
+### 6.2 获取系统信息
+
+获取当前服务端包元信息、操作系统信息以及存储目录（`STORAGE_PATH`）所在文件系统的总空间与剩余可用空间（单位：字节）。
+
+- **URL**：`GET /api/v1/sys/info`
+
+#### 响应（`200 OK`）
+
+```json
+{
+  "package": {
+    "name": "music-center",
+    "version": "1.0.0"
+  },
+  "os": {
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "storage": {
+    "total": 536870912000,
+    "free": 214748364800
+  }
+}
+```

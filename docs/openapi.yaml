@@ -1,0 +1,545 @@
+openapi: 3.1.0
+info:
+  title: Music Center API
+  version: 1.0.0
+  description: |
+    Music Center 后端服务接口规范，提供音乐二进制流上传（服务端 SHA-256 校验）、
+    封面与歌词独立上传/删除、全量/单曲查询、元数据修改、删除以及系统健康检查能力。
+servers:
+  - url: http://localhost:3000
+    description: Local development server
+
+tags:
+  - name: Music
+    description: 音乐上传、查询、修改与删除（不含下载）
+  - name: Assets
+    description: 封面与歌词的独立上传与删除
+  - name: System
+    description: 健康检查与系统信息
+
+paths:
+  /api/v1/music:
+    get:
+      tags: [Music]
+      summary: 查询全部音乐列表
+      description: 返回曲库中全部音乐元数据，按上传时间倒序排列（服务端不做筛选过滤）。
+      operationId: listMusic
+      responses:
+        "200":
+          description: 音乐列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/MusicInfo"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    post:
+      tags: [Music]
+      summary: 上传音乐（二进制流）
+      description: |
+        使用原始二进制请求体上传音频文件，基础元数据通过 Query 参数传递（不含封面和歌词）。
+        后端边写入临时文件边计算 SHA-256，校验通过后保存至 `<storagePath>/music/<hash>.<ext>` 并写入 SQLite；
+        校验失败或空流时清理临时文件并返回 400；重复 hash 返回 409。
+      operationId: uploadMusic
+      parameters:
+        - name: hash
+          in: query
+          required: true
+          description: 音频文件内容的 SHA-256 哈希（64 位十六进制字符串，服务端自动转小写）
+          schema:
+            $ref: "#/components/schemas/Sha256Hash"
+        - name: ext
+          in: query
+          required: true
+          description: 音频文件扩展名（1~16 位字母数字，允许带前导 `.`，服务端自动去除并转小写）
+          schema:
+            $ref: "#/components/schemas/FileExt"
+          example: mp3
+        - name: title
+          in: query
+          required: true
+          description: 歌曲标题（去除首尾空白后非空）
+          schema:
+            type: string
+            minLength: 1
+          example: 夜曲
+        - name: duration
+          in: query
+          required: true
+          description: 音频时长（秒，非负有限数字）
+          schema:
+            type: number
+            minimum: 0
+          example: 226.5
+        - name: bitrate
+          in: query
+          required: true
+          description: 音频比特率（kbps，非负有限数字）
+          schema:
+            type: number
+            minimum: 0
+          example: 320
+        - name: artist
+          in: query
+          required: false
+          description: 歌手 / 艺术家
+          schema:
+            type: string
+          example: 周杰伦
+        - name: album
+          in: query
+          required: false
+          description: 专辑名称
+          schema:
+            type: string
+          example: 十一月的萧邦
+      requestBody:
+        required: true
+        description: 原始音频二进制流（不可为空）
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "201":
+          description: 上传并校验成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MusicInfo"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          description: 该 hash 对应的音乐已存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: Music already exists
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/music/{hash}:
+    parameters:
+      - name: hash
+        in: path
+        required: true
+        description: 音频文件 SHA-256 哈希（64 位十六进制）
+        schema:
+          $ref: "#/components/schemas/Sha256Hash"
+
+    get:
+      tags: [Music]
+      summary: 查询单首音乐详情
+      operationId: getMusic
+      responses:
+        "200":
+          description: 音乐元数据
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MusicInfo"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    patch:
+      tags: [Music]
+      summary: 修改音乐基础元数据
+      description: |
+        部分更新音乐基础元数据。未传入的字段保持不变；可选字段（artist、album）传 `null` 可清空。
+        禁止修改 `hash`、`ext`，封面与歌词请通过专用接口更新。
+      operationId: updateMusic
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MusicUpdateInput"
+      responses:
+        "200":
+          description: 更新后的完整音乐元数据
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MusicInfo"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    delete:
+      tags: [Music]
+      summary: 删除音乐
+      description: |
+        删除数据库记录与磁盘上的 `<storagePath>/music/<hash>.<ext>` 文件，
+        并在关联的封面/歌词文件不再被其他音乐引用时一并清理。
+      operationId: deleteMusic
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteMusicResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/music/{hash}/cover:
+    parameters:
+      - name: hash
+        in: path
+        required: true
+        description: 目标音乐的 SHA-256 哈希
+        schema:
+          $ref: "#/components/schemas/Sha256Hash"
+
+    put:
+      tags: [Assets]
+      summary: 上传或替换音乐封面
+      description: |
+        接收封面图片二进制流，服务端自动计算内容 SHA-256 并保存至 `<storagePath>/cover/<fileHash>.<ext>`，
+        将数据库 `cover` 字段更新为 `<fileHash>.<ext>`。支持多首歌复用同一封面；旧封面若无其他引用则自动删除。
+      operationId: uploadMusicCover
+      parameters:
+        - name: ext
+          in: query
+          required: true
+          description: 封面图片扩展名（如 jpg、png、webp）
+          schema:
+            $ref: "#/components/schemas/FileExt"
+          example: jpg
+      requestBody:
+        required: true
+        description: 封面图片二进制流（不可为空）
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: 更新后的完整音乐元数据
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MusicInfo"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    delete:
+      tags: [Assets]
+      summary: 删除音乐封面
+      description: 清除音乐的封面关联；若原封面文件无其他音乐引用则同步删除磁盘文件。
+      operationId: deleteMusicCover
+      responses:
+        "200":
+          description: 更新后的完整音乐元数据
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MusicInfo"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/music/{hash}/lyrics:
+    parameters:
+      - name: hash
+        in: path
+        required: true
+        description: 目标音乐的 SHA-256 哈希
+        schema:
+          $ref: "#/components/schemas/Sha256Hash"
+
+    put:
+      tags: [Assets]
+      summary: 上传或替换音乐歌词
+      description: |
+        接收歌词文件二进制流，服务端自动计算内容 SHA-256 并保存至 `<storagePath>/lyrics/<fileHash>.<ext>`（默认 ext 为 lrc），
+        将数据库 `lrc` 字段更新为 `<fileHash>.<ext>`。旧歌词文件若无其他引用则自动删除。
+      operationId: uploadMusicLyrics
+      parameters:
+        - name: ext
+          in: query
+          required: false
+          description: 歌词文件扩展名（默认 lrc）
+          schema:
+            $ref: "#/components/schemas/FileExt"
+            default: lrc
+          example: lrc
+      requestBody:
+        required: true
+        description: 歌词文件二进制流（不可为空）
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: 更新后的完整音乐元数据
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MusicInfo"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    delete:
+      tags: [Assets]
+      summary: 删除音乐歌词
+      description: 清除音乐的歌词关联；若原歌词文件无其他音乐引用则同步删除磁盘文件。
+      operationId: deleteMusicLyrics
+      responses:
+        "200":
+          description: 更新后的完整音乐元数据
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MusicInfo"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/health:
+    get:
+      tags: [System]
+      summary: 健康检查
+      operationId: getHealth
+      responses:
+        "200":
+          description: 服务健康状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /api/v1/sys/info:
+    get:
+      tags: [System]
+      summary: 获取系统信息
+      operationId: getSysInfo
+      responses:
+        "200":
+          description: 应用版本与运行环境信息
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SysInfoResponse"
+
+components:
+  schemas:
+    Sha256Hash:
+      type: string
+      pattern: "^[a-fA-F0-9]{64}$"
+      example: b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
+
+    FileExt:
+      type: string
+      pattern: "^\\.?[a-zA-Z0-9]{1,16}$"
+
+    MusicInfo:
+      type: object
+      required:
+        - hash
+        - ext
+        - title
+        - duration
+        - bitrate
+      properties:
+        hash:
+          $ref: "#/components/schemas/Sha256Hash"
+        ext:
+          type: string
+          pattern: "^[a-z0-9]{1,16}$"
+          example: mp3
+        title:
+          type: string
+          minLength: 1
+          example: 夜曲
+        artist:
+          type: string
+          example: 周杰伦
+        album:
+          type: string
+          example: 十一月的萧邦
+        duration:
+          type: number
+          minimum: 0
+          example: 226.5
+        bitrate:
+          type: number
+          minimum: 0
+          example: 320
+        cover:
+          type: string
+          description: 封面文件名（存储于 cover/ 目录）
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.jpg
+        lrc:
+          type: string
+          description: 歌词文件名（存储于 lyrics/ 目录）
+          example: a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3.lrc
+
+    MusicUpdateInput:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          example: 夜曲 (Remastered)
+        artist:
+          type: ["string", "null"]
+          description: 传 null 清空该字段
+          example: 周杰伦
+        album:
+          type: ["string", "null"]
+          description: 传 null 清空该字段
+          example: 十一月的萧邦
+        duration:
+          type: number
+          minimum: 0
+          example: 226.5
+        bitrate:
+          type: number
+          minimum: 0
+          example: 320
+
+    DeleteMusicResponse:
+      type: object
+      required:
+        - deleted
+        - hash
+      properties:
+        deleted:
+          type: boolean
+          const: true
+        hash:
+          $ref: "#/components/schemas/Sha256Hash"
+
+    HealthResponse:
+      type: object
+      required:
+        - status
+        - uptime
+        - timestamp
+      properties:
+        status:
+          type: string
+          example: ok
+        uptime:
+          type: number
+          description: 进程运行时长（秒）
+          example: 123.456
+        timestamp:
+          type: string
+          format: date-time
+          example: "2026-12-12T14:15:00.000Z"
+
+    SysInfoResponse:
+      type: object
+      required:
+        - package
+        - os
+        - storage
+      properties:
+        package:
+          type: object
+          required:
+            - name
+            - version
+          properties:
+            name:
+              type: string
+              example: music-center
+            version:
+              type: string
+              example: 1.0.0
+        os:
+          type: object
+          required:
+            - platform
+            - arch
+          properties:
+            platform:
+              type: string
+              example: linux
+            arch:
+              type: string
+              example: x64
+        storage:
+          type: object
+          required:
+            - total
+            - free
+          properties:
+            total:
+              type: integer
+              description: 存储目录所在文件系统总空间（字节）
+              example: 536870912000
+            free:
+              type: integer
+              description: 存储目录所在文件系统剩余可用空间（字节）
+              example: 214748364800
+
+    ErrorResponse:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          example: Invalid SHA-256 hash
+
+  responses:
+    BadRequest:
+      description: 请求参数、请求体或哈希校验错误
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: 音乐不存在
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: Music not found
+    InternalError:
+      description: 服务器内部错误
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: Internal server error

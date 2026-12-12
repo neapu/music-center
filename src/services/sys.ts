@@ -1,9 +1,20 @@
-import os from "os"
-import fs from "fs"
+import os from "node:os"
+import fs from "node:fs"
+import { env } from "../config/env.js"
 
 interface PackageMeta {
     name: string
     version: string
+}
+
+interface OsInfo {
+    platform: string
+    arch: string
+}
+
+interface StorageInfo {
+    total: number
+    free: number
 }
 
 function loadPkgMeta(): PackageMeta {
@@ -16,11 +27,30 @@ function loadPkgMeta(): PackageMeta {
     }
 }
 
+function getOsInfo(): OsInfo {
+    return {
+        platform: os.platform(),
+        arch: os.arch()
+    }
+}
+
+function getStorageInfo(targetPath: string = env.storagePath): StorageInfo {
+    fs.mkdirSync(targetPath, { recursive: true })
+    const stats = fs.statfsSync(targetPath)
+    return {
+        total: stats.bsize * stats.blocks,
+        free: stats.bsize * stats.bavail
+    }
+}
+
 export function getSysInfo() {
     const pkg = loadPkgMeta()
+    const osInfo = getOsInfo()
+    const storage = getStorageInfo()
 
     return {
-        name: pkg.name ?? "unknown",
-        version: pkg.version ?? "0.0.0"
+        package: pkg,
+        os: osInfo,
+        storage
     }
 }
