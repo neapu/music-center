@@ -34,6 +34,9 @@
   - [8.1 获取光驱与光盘音轨状态](#81-获取光驱与光盘音轨状态)
   - [8.2 弹出光盘](#82-弹出光盘)
   - [8.3 CD 元数据查询与环境变量配置](#83-cd-元数据查询与环境变量配置)
+- [9. 背景图管理接口](#9-背景图管理接口)
+  - [9.1 获取背景图列表](#91-获取背景图列表)
+  - [9.2 上传背景图](#92-上传背景图)
 
 ---
 
@@ -48,6 +51,7 @@
   - **音频文件**：`<STORAGE_PATH>/music/<musicHash>.<ext>`（上传时前端需传 `hash`，后端做 SHA-256 校验）。
   - **封面文件**：`<STORAGE_PATH>/cover/<fileHash>.<ext>`（后端按封面内容自动计算 SHA-256 命名，支持多首歌复用同一封面）。
   - **歌词文件**：`<STORAGE_PATH>/lyrics/<fileHash>.<ext>`（后端按歌词内容自动计算 SHA-256 命名，默认扩展名 `lrc`）。
+  - **背景图文件**：`<STORAGE_PATH>/background/<fileHash>.<ext>`（后端按图片内容自动计算 SHA-256 命名，供客户端按需选择展示）。
   - **数据库**：`<STORAGE_PATH>/music.db`（SQLite WAL 模式），`cover` 和 `lrc` 字段存储对应的**文件名**（不含目录路径）。
   - **引用计数清理**：替换/删除封面、歌词或删除音乐时，仅当该封面/歌词文件不再被曲库中任何其他音乐引用时才会从磁盘删除。
   - 本服务不提供下载接口，也不在服务端做列表筛选过滤（前端拿到全量列表后自行筛选）。
@@ -676,3 +680,75 @@ curl -X PUT \
 | `CD_METADATA_BASE_URL` | （数据源默认地址） | 单一数据源时的自定义 Base URL（可用于镜像或代理） |
 | `CD_METADATA_TIMEOUT_MS` | `5000` | 在线查询超时时间（毫秒） |
 | `CD_METADATA_USER_AGENT` | `music-center/1.0.0` | 在线查询 HTTP `User-Agent` |
+
+---
+
+## 9. 背景图管理接口
+
+背景图供客户端展示使用，服务端仅负责持久化存储与列表返回，客户端自行决定使用哪一张。
+
+### 9.1 获取背景图列表
+
+获取服务端已保存的全部背景图信息，按上传/修改时间倒序排列（最新在前）。
+
+- **URL**：`GET /api/v1/background`
+- **请求参数**：无
+
+#### 响应（`200 OK`）
+
+```json
+[
+  {
+    "fileName": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.jpg",
+    "hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "ext": "jpg",
+    "size": 1048576,
+    "createdAt": 1765558294000
+  }
+]
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `fileName` | `string` | 背景图文件名（位于 `<STORAGE_PATH>/background/` 目录，如 `<fileHash>.<ext>`） |
+| `hash` | `string` | 图片内容 SHA-256 哈希（64 位小写十六进制） |
+| `ext` | `string` | 图片扩展名（小写，不含 `.`） |
+| `size` | `number` | 文件大小（字节） |
+| `createdAt` | `number` | 文件创建/修改时间戳（毫秒） |
+
+#### 调用示例
+
+```bash
+curl -s http://localhost:3000/api/v1/background
+```
+
+---
+
+### 9.2 上传背景图
+
+以原始二进制流上传背景图片，无需前端传 hash。服务端流式计算图片内容的 SHA-256，将其保存到 `<STORAGE_PATH>/background/<fileHash>.<ext>`。若相同内容与扩展名的背景图已存在，则直接复用已有文件并返回 `200 OK`。
+
+- **URL**：`POST /api/v1/background`
+- **请求头**：`Content-Type: application/octet-stream`
+- **请求体**：背景图原始二进制流（不可为空）
+
+#### Query 参数
+
+| 参数 | 类型 | 必填 | 校验规则 | 说明 |
+| --- | --- | --- | --- | --- |
+| `ext` | `string` | 是 | 1~16 位字母数字（可带前导 `.`） | 图片扩展名，如 `jpg`、`png`、`webp` |
+
+#### 响应
+
+- **`201 Created`**：新背景图保存成功，返回 `BackgroundInfo` 对象
+- **`200 OK`**：相同背景图已存在，复用已有文件并返回 `BackgroundInfo` 对象
+- **`400 Bad Request`**：缺少 `ext`、`ext` 非法或上传流为空
+
+#### 调用示例
+
+```bash
+curl -X POST \
+  "http://localhost:3000/api/v1/background?ext=jpg" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @wallpaper.jpg
+```

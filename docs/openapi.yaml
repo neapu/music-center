@@ -18,6 +18,8 @@ tags:
     description: 健康检查与系统信息
   - name: CD
     description: USB 光驱检测、光盘元数据与弹出控制
+  - name: Background
+    description: 客户端背景图上传与列表查询
 
 paths:
   /api/v1/music:
@@ -421,6 +423,65 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/v1/background:
+    get:
+      tags: [Background]
+      summary: 获取背景图列表
+      description: 返回服务端已保存的全部背景图信息，按时间倒序排列（最新在前）。
+      operationId: listBackgrounds
+      responses:
+        "200":
+          description: 背景图列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/BackgroundInfo"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    post:
+      tags: [Background]
+      summary: 上传背景图（二进制流）
+      description: |
+        使用原始二进制流上传背景图片，无需前端传 hash。服务端流式计算 SHA-256 并保存到
+        `<storagePath>/background/<fileHash>.<ext>`；若相同内容与扩展名的背景图已存在，直接复用并返回 200。
+      operationId: uploadBackground
+      parameters:
+        - name: ext
+          in: query
+          required: true
+          description: 图片扩展名（1~16 位字母数字，允许带前导 `.`，服务端自动去除并转小写）
+          schema:
+            $ref: "#/components/schemas/FileExt"
+          example: jpg
+      requestBody:
+        required: true
+        description: 原始背景图二进制流（不可为空）
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "201":
+          description: 新背景图上传成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackgroundInfo"
+        "200":
+          description: 相同背景图已存在，复用已有文件
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackgroundInfo"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
 components:
   schemas:
     Sha256Hash:
@@ -583,6 +644,35 @@ components:
       properties:
         error:
           type: string
+
+    BackgroundInfo:
+      type: object
+      required:
+        - fileName
+        - hash
+        - ext
+        - size
+        - createdAt
+      properties:
+        fileName:
+          type: string
+          description: 背景图文件名（存储于 background/ 目录）
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.jpg
+        hash:
+          $ref: "#/components/schemas/Sha256Hash"
+        ext:
+          type: string
+          pattern: "^[a-z0-9]{1,16}$"
+          example: jpg
+        size:
+          type: integer
+          minimum: 0
+          description: 文件大小（字节）
+          example: 1048576
+        createdAt:
+          type: integer
+          description: 文件创建/修改时间戳（毫秒）
+          example: 1765558294000
 
     CdDriveInfo:
       type: object
