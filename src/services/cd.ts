@@ -6,17 +6,20 @@ import fs from "node:fs"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { Transform } from "node:stream"
+import type { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
 import { promisify } from "node:util"
 import { env } from "../config/env.js"
 import { HttpError } from "../errors.js"
 import {
-    CdMetadataService,
     buildCdTocFromTrackStarts,
-    cdMetadataService,
     computeMusicBrainzDiscId,
 } from "./cd-metadata.js"
+import type { CdToc } from "./cd-metadata.js"
 import { DbService, dbService } from "./db.js"
 import type { CdDiscRecord } from "./db.js"
+import { normalizeExt } from "./music.js"
 import { PlayerError } from "./player.js"
 import type {
     CdTrack,
@@ -50,6 +53,7 @@ export interface RawCdTrackProbe {
 
 export interface RawDiscProbe {
     totalDuration: number
+    toc?: CdToc
     cdTextAlbum?: string
     cdTextArtist?: string
     tracks: RawCdTrackProbe[]
@@ -57,6 +61,20 @@ export interface RawDiscProbe {
 
 export interface CdTrackDetail extends CdTrack {
     startTime: number
+}
+
+export interface CdMetadataTrackInput {
+    track: number
+    title: string
+    artist?: string | null
+}
+
+export interface CdMetadataSaveInput {
+    device?: string
+    album?: string | null
+    artist?: string | null
+    metadataSource?: string
+    tracks: CdMetadataTrackInput[]
 }
 
 export interface CdStatus {
@@ -68,6 +86,7 @@ export interface CdStatus {
     discId: string | null
     album?: string
     artist?: string
+    cover?: string
     metadataSource?: string
     tracks: CdTrackDetail[]
 }
@@ -198,6 +217,11 @@ export class LinuxCdSystemBackend implements CdSystemBackend {
     }
 
     async probeDisc(device: string): Promise<RawDiscProbe | null> {
+        const ioctlProbe = await this.probeDiscWithIoctl(device)
+        if (ioctlProbe) {
+            return ioctlProbe
+        }
+
         const sockPath = path.join(
             os.tmpdir(),
             `music-center-cdprobe-${process.pid}-${crypto.randomUUID().slice(0, 8)}.sock`
@@ -208,6 +232,7 @@ export class LinuxCdSystemBackend implements CdSystemBackend {
             this.mpvPath,
             [
                 "--idle=yes",
+                "--pause=yes",
                 "--no-video",
                 "--no-terminal",
                 "--audio-display=no",
@@ -282,6 +307,117 @@ export class LinuxCdSystemBackend implements CdSystemBackend {
                 }
             }
             unlinkSyncQuiet(sockPath)
+        }
+    }
+
+    private async probeDiscWithIoctl(device: string): Promise<RawDiscProbe | null> {
+        const script = `
+import fcntl, json, os, struct, sys
+
+CDROMREADTOCHDR = 0x5305
+CDROMREADTOCENTRY = 0x5306
+CDROM_LBA = 0x01
+CDROM_LEADOUT = 0xAA
+
+dev = sys.argv[1]
+fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+try:
+    hdr = bytearray(2)
+    fcntl.ioctl(fd, CDROMREADTOCHDR, hdr, True)
+    first_track, last_track = struct.unpack("BB", hdr)
+
+    def read_entry(track_no):
+        buf = bytearray(struct.pack("BBBxiB3x", track_no, 0, CDROM_LBA, 0, 0))
+        fcntl.ioctl(fd, CDROMREADTOCENTRY, buf, True)
+        _, adr_ctrl, _, lba, _ = struct.unpack("BBBxiB3x", buf)
+        ctrl = (adr_ctrl >> 4) & 0x0F if sys.byteorder == "little" else adr_ctrl & 0x0F
+        return lba, bool(ctrl & 0x04)
+
+    entries = []
+    for t in range(first_track, last_track + 1):
+        lba, is_data = read_entry(t)
+        entries.append({"track": t, "lba": lba, "isData": is_data})
+
+    leadout_lba, _ = read_entry(CDROM_LEADOUT)
+    print(json.dumps({"firstTrack": first_track, "lastTrack": last_track, "leadOutLba": leadout_lba, "entries": entries}))
+finally:
+    os.close(fd)
+`
+        let stdout = ""
+        try {
+            const res = await execFileAsync("python3", ["-c", script, device], {
+                timeout: 5000,
+            })
+            stdout = res.stdout
+        } catch {
+            return null
+        }
+
+        let parsed: {
+            firstTrack: number
+            lastTrack: number
+            leadOutLba: number
+            entries: Array<{ track: number; lba: number; isData: boolean }>
+        }
+        try {
+            parsed = JSON.parse(stdout) as typeof parsed
+        } catch {
+            return null
+        }
+
+        if (!Array.isArray(parsed.entries) || parsed.entries.length === 0) {
+            return null
+        }
+
+        const audioEntries: Array<{ track: number; lba: number }> = []
+        let firstTrailingDataLba: number | null = null
+
+        for (const entry of parsed.entries) {
+            if (!entry.isData) {
+                audioEntries.push({ track: entry.track, lba: entry.lba })
+            } else if (audioEntries.length > 0 && firstTrailingDataLba === null) {
+                firstTrailingDataLba = entry.lba
+            }
+        }
+
+        if (audioEntries.length === 0) {
+            return null
+        }
+
+        const PREGAP = 150
+        const FPS = 75
+        const trackOffsets = audioEntries.map((e) => e.lba + PREGAP)
+        // MusicBrainz specification: for Enhanced CDs (CD-Extra) with trailing data session,
+        // lead-out is 11400 frames (152s) before the first data track.
+        const leadOutOffset =
+            firstTrailingDataLba !== null
+                ? firstTrailingDataLba + PREGAP - 11400
+                : parsed.leadOutLba + PREGAP
+
+        const firstOffset = trackOffsets[0]!
+        const toc: CdToc = {
+            firstTrack: audioEntries[0]!.track,
+            lastTrack: audioEntries[audioEntries.length - 1]!.track,
+            leadOutOffset,
+            trackOffsets,
+        }
+
+        const tracks: RawCdTrackProbe[] = audioEntries.map((entry, idx) => {
+            const offset = trackOffsets[idx]!
+            const nextOffset =
+                idx + 1 < trackOffsets.length ? trackOffsets[idx + 1]! : leadOutOffset
+            return {
+                track: entry.track,
+                startTime: Math.max(0, (offset - firstOffset) / FPS),
+                duration: Math.max(0, (nextOffset - offset) / FPS),
+            }
+        })
+
+        const totalDuration = Math.max(0, (leadOutOffset - firstOffset) / FPS)
+        return {
+            totalDuration,
+            toc,
+            tracks,
         }
     }
 
@@ -551,6 +687,7 @@ interface CachedDisc {
     discId: string
     album?: string
     artist?: string
+    cover?: string
     metadataSource: string
     tracks: CdTrackDetail[]
 }
@@ -563,7 +700,7 @@ export interface CdServiceEvents {
 export interface CdServiceOptions {
     backend?: CdSystemBackend
     db?: DbService
-    metadataService?: CdMetadataService
+    storagePath?: string
     defaultDevice?: string
     watchDebounceMs?: number
     watchRetryDelayMs?: number
@@ -573,7 +710,7 @@ export interface CdServiceOptions {
 export class CdService extends EventEmitter<CdServiceEvents> {
     private readonly backend: CdSystemBackend
     private readonly db: DbService
-    private readonly metadata: CdMetadataService
+    private readonly coverDir: string
     private readonly defaultDevice?: string
     private readonly watchDebounceMs: number
     private readonly watchRetryDelayMs: number
@@ -589,7 +726,8 @@ export class CdService extends EventEmitter<CdServiceEvents> {
         super()
         this.backend = options.backend ?? new LinuxCdSystemBackend()
         this.db = options.db ?? dbService
-        this.metadata = options.metadataService ?? cdMetadataService
+        this.coverDir = path.join(options.storagePath ?? env.storagePath, "cover")
+        fs.mkdirSync(this.coverDir, { recursive: true })
         this.defaultDevice = options.defaultDevice ?? env.cdDevice
         this.watchDebounceMs = options.watchDebounceMs ?? 800
         this.watchRetryDelayMs = options.watchRetryDelayMs ?? 1500
@@ -673,6 +811,7 @@ export class CdService extends EventEmitter<CdServiceEvents> {
         }
         if (disc.album) status.album = disc.album
         if (disc.artist) status.artist = disc.artist
+        if (disc.cover) status.cover = disc.cover
         return status
     }
 
@@ -687,7 +826,7 @@ export class CdService extends EventEmitter<CdServiceEvents> {
             return existing
         }
 
-        const promise = this.doResolveDisc(device, refresh).finally(() => {
+        const promise = this.doResolveDisc(device).finally(() => {
             if (this.inFlightProbes.get(device) === promise) {
                 this.inFlightProbes.delete(device)
             }
@@ -696,7 +835,7 @@ export class CdService extends EventEmitter<CdServiceEvents> {
         return promise
     }
 
-    private async doResolveDisc(device: string, refresh: boolean): Promise<CachedDisc | null> {
+    private async doResolveDisc(device: string): Promise<CachedDisc | null> {
 
         const probe = await this.backend.probeDisc(device)
         if (!probe || probe.tracks.length === 0) {
@@ -704,42 +843,16 @@ export class CdService extends EventEmitter<CdServiceEvents> {
             return null
         }
 
-        const toc = buildCdTocFromTrackStarts(
-            probe.tracks.map((t) => t.startTime),
-            probe.totalDuration
-        )
+        const toc =
+            probe.toc ??
+            buildCdTocFromTrackStarts(
+                probe.tracks.map((t) => t.startTime),
+                probe.totalDuration
+            )
         const discId = computeMusicBrainzDiscId(toc)
 
-        // 1. Check SQLite DB cache first (unless refresh=true)
-        let dbRecord: CdDiscRecord | null = refresh ? null : this.db.getCdDisc(discId)
-
-        // 2. If not in DB, query online metadata source and persist to DB on hit
-        if (!dbRecord) {
-            const online = await this.metadata.lookup(toc, discId)
-            if (online) {
-                const toSave: CdDiscRecord = {
-                    discId,
-                    trackCount: probe.tracks.length,
-                    metadataSource: online.source,
-                    tracks: probe.tracks.map((pt) => {
-                        const match = online.tracks.find((ot) => ot.trackNumber === pt.track)
-                        const tr = {
-                            trackNumber: pt.track,
-                            title: match?.title ?? `Track ${pt.track}`,
-                            duration: pt.duration,
-                        } as { trackNumber: number; title: string; artist?: string; duration: number }
-                        const artist = match?.artist ?? online.artist
-                        if (artist) tr.artist = artist
-                        return tr
-                    }),
-                }
-                if (online.album) toSave.title = online.album
-                if (online.artist) toSave.artist = online.artist
-
-                this.db.saveCdDisc(toSave)
-                dbRecord = toSave
-            }
-        }
+        // 1. Check SQLite DB cache first
+        const dbRecord: CdDiscRecord | null = this.db.getCdDisc(discId)
 
         let resolved: CachedDisc
         if (dbRecord) {
@@ -760,11 +873,13 @@ export class CdService extends EventEmitter<CdServiceEvents> {
                     const artist = saved?.artist ?? dbRecord.artist
                     if (artist) detail.artist = artist
                     if (dbRecord.title) detail.album = dbRecord.title
+                    if (dbRecord.cover) detail.cover = dbRecord.cover
                     return detail
                 }),
             }
             if (dbRecord.title) resolved.album = dbRecord.title
             if (dbRecord.artist) resolved.artist = dbRecord.artist
+            if (dbRecord.cover) resolved.cover = dbRecord.cover
         } else {
             // 3. Fallback to CD-TEXT (or generic Track N), do not pollute DB
             const hasCdText = Boolean(
@@ -797,6 +912,239 @@ export class CdService extends EventEmitter<CdServiceEvents> {
 
         this.discCache.set(device, resolved)
         return resolved
+    }
+
+    async saveDiscMetadata(input: CdMetadataSaveInput): Promise<CdStatus> {
+        const drives = await this.listDrives()
+        if (drives.length === 0) {
+            throw new HttpError(404, "No optical drive detected")
+        }
+
+        const preferred = input.device ?? this.defaultDevice
+        const drive = preferred
+            ? drives.find((d) => d.device === preferred)
+            : drives[0]
+
+        if (!drive) {
+            throw new HttpError(404, `Optical drive not found: ${preferred}`)
+        }
+
+        const current = await this.resolveDisc(drive.device, false)
+        if (!current || current.tracks.length === 0) {
+            throw new HttpError(404, "No audio CD detected in drive")
+        }
+
+        const album = cleanMetadataString(input.album)
+        const artist = cleanMetadataString(input.artist)
+        const source = cleanMetadataString(input.metadataSource) ?? "manual"
+
+        const trackMap = new Map<number, CdMetadataTrackInput>()
+        for (const tr of input.tracks) {
+            trackMap.set(tr.track, tr)
+        }
+
+        const existingDb = this.db.getCdDisc(current.discId)
+        const preservedCover = existingDb?.cover ?? current.cover
+
+        const toSave: CdDiscRecord = {
+            discId: current.discId,
+            trackCount: current.tracks.length,
+            metadataSource: source,
+            tracks: current.tracks.map((existing) => {
+                const patch = trackMap.get(existing.track)
+                const title =
+                    cleanMetadataString(patch?.title) ??
+                    existing.title ??
+                    `Track ${existing.track}`
+                const trackArtist =
+                    patch && patch.artist !== undefined
+                        ? cleanMetadataString(patch.artist)
+                        : artist ?? existing.artist
+                const record: {
+                    trackNumber: number
+                    title: string
+                    artist?: string
+                    duration: number
+                } = {
+                    trackNumber: existing.track,
+                    title,
+                    duration: existing.duration,
+                }
+                if (trackArtist) record.artist = trackArtist
+                return record
+            }),
+        }
+        if (album) toSave.title = album
+        if (artist) toSave.artist = artist
+        if (preservedCover) toSave.cover = preservedCover
+
+        this.db.saveCdDisc(toSave)
+
+        const updatedCached: CachedDisc = {
+            discId: current.discId,
+            metadataSource: source,
+            tracks: current.tracks.map((existing) => {
+                const saved = toSave.tracks.find((t) => t.trackNumber === existing.track)
+                const detail: CdTrackDetail = {
+                    source: "cd",
+                    track: existing.track,
+                    device: drive.device,
+                    discId: current.discId,
+                    title: saved?.title ?? `Track ${existing.track}`,
+                    startTime: existing.startTime,
+                    duration: existing.duration,
+                }
+                const trackArtist = saved?.artist ?? artist
+                if (trackArtist) detail.artist = trackArtist
+                if (album) detail.album = album
+                if (preservedCover) detail.cover = preservedCover
+                return detail
+            }),
+        }
+        if (album) updatedCached.album = album
+        if (artist) updatedCached.artist = artist
+        if (preservedCover) updatedCached.cover = preservedCover
+
+        this.discCache.set(drive.device, updatedCached)
+        const status = await this.getStatus(drive.device, false)
+        this.emit("change", status)
+        return status
+    }
+
+    async uploadDiscCover(
+        stream: Readable,
+        rawExt: string,
+        requestedDevice?: string
+    ): Promise<CdStatus> {
+        const ext = normalizeExt(rawExt)
+        const drives = await this.listDrives()
+        if (drives.length === 0) {
+            throw new HttpError(404, "No optical drive detected")
+        }
+
+        const preferred = requestedDevice ?? this.defaultDevice
+        const drive = preferred
+            ? drives.find((d) => d.device === preferred)
+            : drives[0]
+        if (!drive) {
+            throw new HttpError(404, `Optical drive not found: ${preferred}`)
+        }
+
+        const current = await this.resolveDisc(drive.device, false)
+        if (!current || current.tracks.length === 0) {
+            throw new HttpError(404, "No audio CD detected in drive")
+        }
+
+        fs.mkdirSync(this.coverDir, { recursive: true })
+        const tempPath = path.join(this.coverDir, `.upload-${crypto.randomUUID()}.tmp`)
+        const hasher = crypto.createHash("sha256")
+        let bytesWritten = 0
+
+        const meter = new Transform({
+            transform(chunk: Buffer, _enc, cb) {
+                bytesWritten += chunk.length
+                hasher.update(chunk)
+                cb(null, chunk)
+            },
+        })
+
+        try {
+            await pipeline(stream, meter, fs.createWriteStream(tempPath))
+            if (bytesWritten === 0) {
+                throw new HttpError(400, "Empty upload body")
+            }
+            const fileName = `${hasher.digest("hex")}.${ext}`
+            const finalPath = path.join(this.coverDir, fileName)
+            if (fs.existsSync(finalPath)) {
+                unlinkSyncQuiet(tempPath)
+            } else {
+                await fs.promises.rename(tempPath, finalPath)
+            }
+
+            const existingDb = this.db.getCdDisc(current.discId)
+            const oldCover = existingDb?.cover ?? current.cover
+            const toSave: CdDiscRecord = {
+                discId: current.discId,
+                trackCount: current.tracks.length,
+                metadataSource: existingDb?.metadataSource ?? (current.metadataSource === "none" ? "manual" : current.metadataSource),
+                cover: fileName,
+                tracks: current.tracks.map((tr) => {
+                    const rec: { trackNumber: number; title: string; artist?: string; duration: number } = {
+                        trackNumber: tr.track,
+                        title: tr.title ?? `Track ${tr.track}`,
+                        duration: tr.duration,
+                    }
+                    if (tr.artist) rec.artist = tr.artist
+                    return rec
+                }),
+            }
+            if (existingDb?.title ?? current.album) toSave.title = existingDb?.title ?? current.album
+            if (existingDb?.artist ?? current.artist) toSave.artist = existingDb?.artist ?? current.artist
+
+            this.db.saveCdDisc(toSave)
+
+            if (oldCover && oldCover !== fileName && this.db.countByCover(oldCover) === 0) {
+                unlinkSyncQuiet(path.join(this.coverDir, oldCover))
+            }
+
+            const updatedCached: CachedDisc = {
+                ...current,
+                metadataSource: toSave.metadataSource,
+                cover: fileName,
+                tracks: current.tracks.map((tr) => ({ ...tr, cover: fileName })),
+            }
+            this.discCache.set(drive.device, updatedCached)
+            const status = await this.getStatus(drive.device, false)
+            this.emit("change", status)
+            return status
+        } catch (err) {
+            unlinkSyncQuiet(tempPath)
+            throw err
+        }
+    }
+
+    async removeDiscCover(requestedDevice?: string): Promise<CdStatus> {
+        const drives = await this.listDrives()
+        if (drives.length === 0) {
+            throw new HttpError(404, "No optical drive detected")
+        }
+
+        const preferred = requestedDevice ?? this.defaultDevice
+        const drive = preferred
+            ? drives.find((d) => d.device === preferred)
+            : drives[0]
+        if (!drive) {
+            throw new HttpError(404, `Optical drive not found: ${preferred}`)
+        }
+
+        const current = await this.resolveDisc(drive.device, false)
+        if (!current || current.tracks.length === 0) {
+            throw new HttpError(404, "No audio CD detected in drive")
+        }
+
+        const existingDb = this.db.getCdDisc(current.discId)
+        const oldCover = existingDb?.cover ?? current.cover
+        if (existingDb && existingDb.cover) {
+            const { cover: _removed, ...rest } = existingDb
+            this.db.saveCdDisc(rest)
+        }
+
+        if (oldCover && this.db.countByCover(oldCover) === 0) {
+            unlinkSyncQuiet(path.join(this.coverDir, oldCover))
+        }
+
+        const { cover: _c, ...cachedWithoutCover } = current
+        const updatedCached: CachedDisc = {
+            ...cachedWithoutCover,
+            tracks: current.tracks.map((tr) => {
+                const { cover: _tc, ...restTr } = tr
+                return restTr
+            }),
+        }
+        this.discCache.set(drive.device, updatedCached)
+        const status = await this.getStatus(drive.device, false)
+        this.emit("change", status)
+        return status
     }
 
     async eject(requestedDevice?: string): Promise<string> {
@@ -977,10 +1325,10 @@ export class CdTrackSource implements TrackSourceAdapter {
 
         const mpvOptions: Record<string, string> = {
             "cdda-device": device,
-            start: `#${trackNum}`,
-        }
-        if (trackNum < disc.tracks.length) {
-            mpvOptions.end = `#${trackNum + 1}`
+            "cdda-paranoia": String(env.cdParanoia),
+            "cdda-skip": "yes",
+            "demuxer-readahead-secs": "2",
+            start: String(trackDetail.startTime),
         }
 
         const track: CdTrack = {
@@ -993,11 +1341,13 @@ export class CdTrackSource implements TrackSourceAdapter {
         if (trackDetail.title) track.title = trackDetail.title
         if (trackDetail.artist) track.artist = trackDetail.artist
         if (trackDetail.album) track.album = trackDetail.album
+        if (trackDetail.cover) track.cover = trackDetail.cover
 
         return {
             uri: "cdda://",
             mpvOptions,
             timeOffset: trackDetail.startTime,
+            sessionKey: `cd:${device}:${disc.discId}`,
             track,
         }
     }

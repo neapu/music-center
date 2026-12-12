@@ -62,8 +62,8 @@ function parseUpdateBody(body: unknown): MusicMetaUpdateInput {
     }
 
     const record = body as Record<string, unknown>
-    if ("hash" in record || "ext" in record) {
-        throw new HttpError(400, "Fields 'hash' and 'ext' cannot be modified")
+    if ("hash" in record || "ext" in record || "duration" in record || "bitrate" in record) {
+        throw new HttpError(400, "Fields 'hash', 'ext', 'duration', and 'bitrate' cannot be modified")
     }
     if ("cover" in record || "lrc" in record) {
         throw new HttpError(400, "Use dedicated cover/lyrics endpoints to update 'cover' and 'lrc'")
@@ -73,8 +73,6 @@ function parseUpdateBody(body: unknown): MusicMetaUpdateInput {
     if ("title" in record) patch.title = record.title as string
     if ("artist" in record) patch.artist = record.artist as string | null
     if ("album" in record) patch.album = record.album as string | null
-    if ("duration" in record) patch.duration = record.duration as number
-    if ("bitrate" in record) patch.bitrate = record.bitrate as number
 
     return patch
 }

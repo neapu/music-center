@@ -37,15 +37,51 @@ export interface CdDiscRecord {
     discId: string
     title?: string
     artist?: string
+    cover?: string
     trackCount: number
     metadataSource: string
     tracks: CdTrackRecord[]
+}
+
+export interface PlaylistSummary {
+    id: string
+    name: string
+    description?: string
+    trackCount: number
+    cover?: string
+    trackHashes: string[]
+    createdAt: number
+    updatedAt: number
+}
+
+export interface PlaylistDetail extends PlaylistSummary {
+    tracks: MusicInfo[]
+}
+
+export interface PlaylistUpdateInput {
+    name?: string
+    description?: string | null
+}
+
+interface PlaylistRow {
+    id: string
+    name: string
+    description: string | null
+    created_at: number
+    updated_at: number
+}
+
+interface PlaylistTrackSummaryRow {
+    playlist_id: string
+    music_hash: string
+    cover: string | null
 }
 
 interface CdDiscRow {
     disc_id: string
     title: string | null
     artist: string | null
+    cover: string | null
     track_count: number
     metadata_source: string
 }
@@ -113,12 +149,19 @@ export class DbService {
                 disc_id TEXT PRIMARY KEY,
                 title TEXT,
                 artist TEXT,
+                cover TEXT,
                 track_count INTEGER NOT NULL,
                 metadata_source TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
         `)
+        const cdDiscCols = this.db
+            .prepare("PRAGMA table_info(cd_disc)")
+            .all() as unknown as Array<{ name: string }>
+        if (!cdDiscCols.some((c) => c.name === "cover")) {
+            this.db.exec("ALTER TABLE cd_disc ADD COLUMN cover TEXT")
+        }
         this.db.exec(`
             CREATE TABLE IF NOT EXISTS cd_track (
                 disc_id TEXT NOT NULL,
@@ -129,6 +172,30 @@ export class DbService {
                 PRIMARY KEY (disc_id, track_number),
                 FOREIGN KEY (disc_id) REFERENCES cd_disc(disc_id) ON DELETE CASCADE
             )
+        `)
+        this.db.exec(`
+            CREATE TABLE IF NOT EXISTS playlist (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+        `)
+        this.db.exec(`
+            CREATE TABLE IF NOT EXISTS playlist_track (
+                playlist_id TEXT NOT NULL,
+                music_hash TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY (playlist_id, music_hash),
+                FOREIGN KEY (playlist_id) REFERENCES playlist(id) ON DELETE CASCADE,
+                FOREIGN KEY (music_hash) REFERENCES music(hash) ON DELETE CASCADE
+            )
+        `)
+        this.db.exec(`
+            CREATE INDEX IF NOT EXISTS idx_playlist_track_order
+            ON playlist_track (playlist_id, position ASC, added_at ASC)
         `)
     }
 
@@ -225,9 +292,13 @@ export class DbService {
     }
 
     countByCover(cover: string): number {
-        const stmt = this.db.prepare("SELECT COUNT(*) AS cnt FROM music WHERE cover = ?")
-        const row = stmt.get(cover) as unknown as { cnt: number } | undefined
-        return Number(row?.cnt ?? 0)
+        const musicRow = this.db
+            .prepare("SELECT COUNT(*) AS cnt FROM music WHERE cover = ?")
+            .get(cover) as unknown as { cnt: number } | undefined
+        const cdRow = this.db
+            .prepare("SELECT COUNT(*) AS cnt FROM cd_disc WHERE cover = ?")
+            .get(cover) as unknown as { cnt: number } | undefined
+        return Number(musicRow?.cnt ?? 0) + Number(cdRow?.cnt ?? 0)
     }
 
     countByLrc(lrc: string): number {
@@ -238,7 +309,7 @@ export class DbService {
 
     getCdDisc(discId: string): CdDiscRecord | null {
         const discStmt = this.db.prepare(`
-            SELECT disc_id, title, artist, track_count, metadata_source
+            SELECT disc_id, title, artist, cover, track_count, metadata_source
             FROM cd_disc
             WHERE disc_id = ?
         `)
@@ -269,6 +340,7 @@ export class DbService {
         }
         if (discRow.title !== null) record.title = discRow.title
         if (discRow.artist !== null) record.artist = discRow.artist
+        if (discRow.cover !== null) record.cover = discRow.cover
         return record
     }
 
@@ -277,11 +349,12 @@ export class DbService {
         this.db.exec("BEGIN")
         try {
             const upsertDisc = this.db.prepare(`
-                INSERT INTO cd_disc (disc_id, title, artist, track_count, metadata_source, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO cd_disc (disc_id, title, artist, cover, track_count, metadata_source, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(disc_id) DO UPDATE SET
                     title = excluded.title,
                     artist = excluded.artist,
+                    cover = excluded.cover,
                     track_count = excluded.track_count,
                     metadata_source = excluded.metadata_source,
                     updated_at = excluded.updated_at
@@ -290,6 +363,7 @@ export class DbService {
                 disc.discId,
                 disc.title ?? null,
                 disc.artist ?? null,
+                disc.cover ?? null,
                 disc.trackCount,
                 disc.metadataSource,
                 now,
@@ -321,6 +395,267 @@ export class DbService {
     deleteCdDisc(discId: string): boolean {
         const result = this.db.prepare("DELETE FROM cd_disc WHERE disc_id = ?").run(discId)
         return Number(result.changes) > 0
+    }
+
+    listPlaylists(): PlaylistSummary[] {
+        const playlistRows = this.db
+            .prepare(`
+                SELECT id, name, description, created_at, updated_at
+                FROM playlist
+                ORDER BY updated_at DESC, created_at DESC, rowid DESC
+            `)
+            .all() as unknown as PlaylistRow[]
+
+        if (playlistRows.length === 0) return []
+
+        const trackRows = this.db
+            .prepare(`
+                SELECT pt.playlist_id, pt.music_hash, m.cover
+                FROM playlist_track pt
+                JOIN music m ON m.hash = pt.music_hash
+                ORDER BY pt.playlist_id ASC, pt.position ASC, pt.added_at ASC
+            `)
+            .all() as unknown as PlaylistTrackSummaryRow[]
+
+        const hashesByPlaylist = new Map<string, string[]>()
+        const coverByPlaylist = new Map<string, string>()
+
+        for (const row of trackRows) {
+            let list = hashesByPlaylist.get(row.playlist_id)
+            if (!list) {
+                list = []
+                hashesByPlaylist.set(row.playlist_id, list)
+            }
+            list.push(row.music_hash)
+            if (row.cover && !coverByPlaylist.has(row.playlist_id)) {
+                coverByPlaylist.set(row.playlist_id, row.cover)
+            }
+        }
+
+        return playlistRows.map((row) => {
+            const trackHashes = hashesByPlaylist.get(row.id) ?? []
+            const summary: PlaylistSummary = {
+                id: row.id,
+                name: row.name,
+                trackCount: trackHashes.length,
+                trackHashes,
+                createdAt: row.created_at,
+                updatedAt: row.updated_at,
+            }
+            if (row.description !== null) summary.description = row.description
+            const cover = coverByPlaylist.get(row.id)
+            if (cover) summary.cover = cover
+            return summary
+        })
+    }
+
+    getPlaylist(id: string): PlaylistDetail | null {
+        const row = this.db
+            .prepare(`
+                SELECT id, name, description, created_at, updated_at
+                FROM playlist
+                WHERE id = ?
+            `)
+            .get(id) as unknown as PlaylistRow | undefined
+
+        if (!row) return null
+
+        const trackRows = this.db
+            .prepare(`
+                SELECT m.hash, m.ext, m.title, m.artist, m.album, m.duration, m.bitrate, m.cover, m.lrc
+                FROM playlist_track pt
+                JOIN music m ON m.hash = pt.music_hash
+                WHERE pt.playlist_id = ?
+                ORDER BY pt.position ASC, pt.added_at ASC
+            `)
+            .all(id) as unknown as MusicRow[]
+
+        const tracks = trackRows.map(rowToMusicInfo)
+        const trackHashes = tracks.map((t) => t.hash)
+        const firstCover = tracks.find((t) => t.cover)?.cover
+
+        const detail: PlaylistDetail = {
+            id: row.id,
+            name: row.name,
+            trackCount: tracks.length,
+            trackHashes,
+            tracks,
+            createdAt: row.created_at,
+            updatedAt: row.updated_at,
+        }
+        if (row.description !== null) detail.description = row.description
+        if (firstCover) detail.cover = firstCover
+        return detail
+    }
+
+    createPlaylist(id: string, name: string, description?: string): PlaylistDetail {
+        const now = Date.now()
+        this.db
+            .prepare(`
+                INSERT INTO playlist (id, name, description, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+            `)
+            .run(id, name, description ?? null, now, now)
+
+        return this.getPlaylist(id)!
+    }
+
+    updatePlaylist(id: string, patch: PlaylistUpdateInput): PlaylistDetail | null {
+        const assignments: string[] = []
+        const params: SQLInputValue[] = []
+
+        if (patch.name !== undefined) {
+            assignments.push("name = ?")
+            params.push(patch.name)
+        }
+        if (patch.description !== undefined) {
+            assignments.push("description = ?")
+            params.push(patch.description)
+        }
+
+        if (assignments.length === 0) {
+            return this.getPlaylist(id)
+        }
+
+        assignments.push("updated_at = ?")
+        params.push(Date.now())
+        params.push(id)
+
+        const result = this.db
+            .prepare(`UPDATE playlist SET ${assignments.join(", ")} WHERE id = ?`)
+            .run(...params)
+        if (Number(result.changes) === 0) return null
+        return this.getPlaylist(id)
+    }
+
+    deletePlaylist(id: string): boolean {
+        const result = this.db.prepare("DELETE FROM playlist WHERE id = ?").run(id)
+        return Number(result.changes) > 0
+    }
+
+    addTracksToPlaylist(id: string, hashes: string[]): PlaylistDetail | null {
+        const existing = this.db
+            .prepare("SELECT id FROM playlist WHERE id = ?")
+            .get(id) as unknown as { id: string } | undefined
+        if (!existing) return null
+
+        const now = Date.now()
+        this.db.exec("BEGIN")
+        try {
+            const maxRow = this.db
+                .prepare("SELECT COALESCE(MAX(position), -1) AS max_pos FROM playlist_track WHERE playlist_id = ?")
+                .get(id) as unknown as { max_pos: number }
+            let nextPos = Number(maxRow?.max_pos ?? -1) + 1
+
+            const insertStmt = this.db.prepare(`
+                INSERT OR IGNORE INTO playlist_track (playlist_id, music_hash, position, added_at)
+                VALUES (?, ?, ?, ?)
+            `)
+
+            let addedAny = false
+            for (const hash of hashes) {
+                const res = insertStmt.run(id, hash, nextPos, now)
+                if (Number(res.changes) > 0) {
+                    nextPos++
+                    addedAny = true
+                }
+            }
+
+            if (addedAny) {
+                this.db
+                    .prepare("UPDATE playlist SET updated_at = ? WHERE id = ?")
+                    .run(now, id)
+            }
+
+            this.db.exec("COMMIT")
+        } catch (err) {
+            this.db.exec("ROLLBACK")
+            throw err
+        }
+
+        return this.getPlaylist(id)
+    }
+
+    removeTrackFromPlaylist(id: string, hash: string): PlaylistDetail | null {
+        const existing = this.db
+            .prepare("SELECT id FROM playlist WHERE id = ?")
+            .get(id) as unknown as { id: string } | undefined
+        if (!existing) return null
+
+        const now = Date.now()
+        this.db.exec("BEGIN")
+        try {
+            const res = this.db
+                .prepare("DELETE FROM playlist_track WHERE playlist_id = ? AND music_hash = ?")
+                .run(id, hash)
+            if (Number(res.changes) > 0) {
+                this.db
+                    .prepare("UPDATE playlist SET updated_at = ? WHERE id = ?")
+                    .run(now, id)
+            }
+            this.db.exec("COMMIT")
+        } catch (err) {
+            this.db.exec("ROLLBACK")
+            throw err
+        }
+
+        return this.getPlaylist(id)
+    }
+
+    reorderPlaylistTracks(id: string, orderedHashes: string[]): PlaylistDetail | null {
+        const existing = this.db
+            .prepare("SELECT id FROM playlist WHERE id = ?")
+            .get(id) as unknown as { id: string } | undefined
+        if (!existing) return null
+
+        const currentRows = this.db
+            .prepare(`
+                SELECT music_hash
+                FROM playlist_track
+                WHERE playlist_id = ?
+                ORDER BY position ASC, added_at ASC
+            `)
+            .all(id) as unknown as Array<{ music_hash: string }>
+
+        const currentSet = new Set(currentRows.map((r) => r.music_hash))
+        const seen = new Set<string>()
+        const finalOrder: string[] = []
+
+        for (const h of orderedHashes) {
+            if (currentSet.has(h) && !seen.has(h)) {
+                seen.add(h)
+                finalOrder.push(h)
+            }
+        }
+        // Keep any remaining tracks not specified in orderedHashes at the end in their existing order
+        for (const row of currentRows) {
+            if (!seen.has(row.music_hash)) {
+                seen.add(row.music_hash)
+                finalOrder.push(row.music_hash)
+            }
+        }
+
+        const now = Date.now()
+        this.db.exec("BEGIN")
+        try {
+            const updatePos = this.db.prepare(`
+                UPDATE playlist_track
+                SET position = ?
+                WHERE playlist_id = ? AND music_hash = ?
+            `)
+            finalOrder.forEach((hash, i) => {
+                updatePos.run(i, id, hash)
+            })
+            this.db
+                .prepare("UPDATE playlist SET updated_at = ? WHERE id = ?")
+                .run(now, id)
+            this.db.exec("COMMIT")
+        } catch (err) {
+            this.db.exec("ROLLBACK")
+            throw err
+        }
+
+        return this.getPlaylist(id)
     }
 
     close(): void {

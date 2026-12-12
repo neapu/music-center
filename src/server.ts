@@ -8,13 +8,31 @@ import { attachPlayerWebSocket } from "./ws/player.js"
 playerService.registerSource(new CdTrackSource(cdService))
 
 const onCdRemoved = (device: string) => {
-    if (playerService.getActiveCdDevice() === device) {
-        void playerService.stop().catch((err: unknown) => {
-            console.error("Error stopping CD playback after drive removal:", err)
+    void playerService.resetCdSession(device).catch((err: unknown) => {
+        console.error("Error resetting CD playback after drive removal:", err)
+    })
+}
+
+const onCdChange = (status: {
+    activeDevice: string | null
+    hasDisc: boolean
+    hasAudio: boolean
+    discId: string | null
+}) => {
+    const currentCd = playerService.getCurrentCdInfo()
+    if (!currentCd) return
+    const sameDevice =
+        !status.activeDevice || !currentCd.device || currentCd.device === status.activeDevice
+    if (!sameDevice) return
+    if (!status.hasDisc || !status.hasAudio || (status.discId && currentCd.discId && status.discId !== currentCd.discId)) {
+        void playerService.resetCdSession(currentCd.device ?? undefined).catch((err: unknown) => {
+            console.error("Error resetting CD playback after disc change:", err)
         })
     }
 }
+
 cdService.on("removed", onCdRemoved)
+cdService.on("change", onCdChange)
 
 if (env.cdWatch) {
     cdService.startWatching()
@@ -35,6 +53,7 @@ async function shutdown(signal: string) {
     console.log(`\nReceived ${signal}, shutting down...`)
 
     cdService.off("removed", onCdRemoved)
+    cdService.off("change", onCdChange)
     cdService.stopWatching()
 
     try {

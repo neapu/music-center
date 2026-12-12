@@ -10,8 +10,6 @@ export const env = {
   progressIntervalMs: Number(process.env.PROGRESS_INTERVAL_MS ?? 500),
   cdDevice: process.env.CD_DEVICE || undefined,
   cdWatch: process.env.CD_WATCH !== 'false',
-  cdMetadataSource: process.env.CD_METADATA_SOURCE ?? 'musicbrainz',
-  cdMetadataBaseUrl: process.env.CD_METADATA_BASE_URL || undefined,
-  cdMetadataTimeoutMs: Number(process.env.CD_METADATA_TIMEOUT_MS ?? 5000),
-  cdMetadataUserAgent: process.env.CD_METADATA_USER_AGENT ?? 'music-center/1.0.0',
+  cdParanoia: Math.min(2, Math.max(0, Number(process.env.CD_PARANOIA ?? 0) || 0)),
+  clientDistPath: process.env.CLIENT_DIST_PATH ?? path.resolve(process.cwd(), '..', 'music-center-web', 'dist'),
 } as const;

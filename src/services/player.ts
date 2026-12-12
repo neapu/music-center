@@ -48,6 +48,7 @@ export interface CdTrack {
     title?: string
     artist?: string
     album?: string
+    cover?: string
     duration: number
 }
 
@@ -70,6 +71,7 @@ export interface ResolvedTrack {
     uri: string
     mpvOptions?: Record<string, string>
     timeOffset?: number
+    sessionKey?: string
     track: TrackInfo
 }
 
@@ -221,6 +223,10 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
     private shufflePos = -1
 
     private mpvStarted = false
+    private activeSessionKey: string | null = null
+    private currentTrackEndTime: number | null = null
+    private trackBoundaryPending = false
+    private lastAbsolutePos = 0
     private loadToken = 0
     private lastProgressEmitAt = 0
     private queue: Promise<void> = Promise.resolve()
@@ -249,6 +255,59 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
         if (this.source !== "cd") return null
         if (this.status !== "playing" && this.status !== "paused") return null
         return typeof this.sourceContext?.device === "string" ? this.sourceContext.device : null
+    }
+
+    getCurrentCdInfo(): { device: string | null; discId: string | null } | null {
+        if (this.source !== "cd") return null
+        const device =
+            typeof this.sourceContext?.device === "string"
+                ? this.sourceContext.device
+                : this.currentTrack?.source === "cd"
+                  ? (this.currentTrack.device ?? null)
+                  : null
+        const discId =
+            this.currentTrack?.source === "cd" ? (this.currentTrack.discId ?? null) : null
+        return { device, discId }
+    }
+
+    resetCdSession(device?: string): Promise<PlayerState> {
+        return this.enqueue(async () => {
+            if (this.source !== "cd") {
+                return this.getState()
+            }
+            const currentDevice =
+                typeof this.sourceContext?.device === "string"
+                    ? this.sourceContext.device
+                    : this.currentTrack?.source === "cd"
+                      ? this.currentTrack.device
+                      : undefined
+            if (device && currentDevice && currentDevice !== device) {
+                return this.getState()
+            }
+
+            this.loadToken++
+            this.activeSessionKey = null
+            this.currentTrackEndTime = null
+            this.trackBoundaryPending = false
+            if (this.mpvStarted) {
+                await this.mpv.stop().catch(() => undefined)
+            }
+
+            this.status = "idle"
+            this.source = null
+            this.sourceContext = undefined
+            this.playlist = []
+            this.currentIndex = -1
+            this.currentTrack = null
+            this.position = 0
+            this.duration = 0
+            this.currentTimeOffset = 0
+            this.shuffleOrder = []
+            this.shufflePos = -1
+
+            this.emitState("status_change")
+            return this.getState()
+        })
     }
 
     getState(): PlayerState {
@@ -297,9 +356,30 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
     private bindMpvEvents(): void {
         this.mpv.on("time-pos", (pos) => {
             if (!Number.isFinite(pos) || pos < 0) return
-            this.position = Math.max(0, pos - this.currentTimeOffset)
+            this.lastAbsolutePos = pos
+            const relative = Math.max(0, pos - this.currentTimeOffset)
+            this.position =
+                this.activeSessionKey !== null && this.duration > 0
+                    ? Math.min(relative, this.duration)
+                    : relative
+
             if (this.status === "playing") {
                 this.emitProgress(false)
+                if (
+                    this.activeSessionKey !== null &&
+                    this.currentTrackEndTime !== null &&
+                    !this.trackBoundaryPending &&
+                    pos >= this.currentTrackEndTime - 0.12
+                ) {
+                    this.trackBoundaryPending = true
+                    const tokenAtEvent = this.loadToken
+                    void this.enqueue(() => this.handleTrackEof(tokenAtEvent)).catch(
+                        (err: unknown) => {
+                            const msg = err instanceof Error ? err.message : String(err)
+                            this.emit("error", msg)
+                        }
+                    )
+                }
             }
         })
 
@@ -314,11 +394,17 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
         this.mpv.on("end-file", (ev: MpvEndFileEvent) => {
             const tokenAtEvent = this.loadToken
             if (ev.reason === "eof") {
+                this.activeSessionKey = null
+                this.currentTrackEndTime = null
+                this.trackBoundaryPending = false
                 void this.enqueue(() => this.handleTrackEof(tokenAtEvent)).catch((err: unknown) => {
                     const msg = err instanceof Error ? err.message : String(err)
                     this.emit("error", msg)
                 })
             } else if (ev.reason === "error") {
+                this.activeSessionKey = null
+                this.currentTrackEndTime = null
+                this.trackBoundaryPending = false
                 void this.enqueue(async () => {
                     if (this.loadToken !== tokenAtEvent) return
                     const detail = ev.fileError ? `: ${ev.fileError}` : ""
@@ -336,6 +422,9 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
 
         this.mpv.on("exit", ({ code, signal }) => {
             this.mpvStarted = false
+            this.activeSessionKey = null
+            this.currentTrackEndTime = null
+            this.trackBoundaryPending = false
             if (this.status === "playing" || this.status === "paused") {
                 this.status = "stopped"
                 this.position = 0
@@ -382,7 +471,41 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
         this.shufflePos = 0
     }
 
-    private async loadIndex(index: number, reason: StateChangeReason): Promise<void> {
+    private async startOrSeekResolved(resolved: ResolvedTrack): Promise<void> {
+        await this.ensureMpvStarted()
+        this.loadToken++
+        this.trackBoundaryPending = false
+
+        const canReuseSession =
+            Boolean(resolved.sessionKey) &&
+            this.activeSessionKey === resolved.sessionKey &&
+            (this.status === "playing" || this.status === "paused")
+
+        if (canReuseSession) {
+            await this.mpv.seek(resolved.timeOffset ?? 0)
+            await this.mpv.setPause(false)
+        } else {
+            await this.mpv.setPause(false)
+            await this.mpv.loadFile(
+                resolved.uri,
+                resolved.mpvOptions ? { mpvOptions: resolved.mpvOptions } : undefined
+            )
+            this.activeSessionKey = resolved.sessionKey ?? null
+        }
+
+        const timeOffset = resolved.timeOffset ?? 0
+        this.currentTimeOffset = timeOffset
+        this.currentTrackEndTime =
+            resolved.sessionKey && resolved.track.duration > 0
+                ? timeOffset + resolved.track.duration
+                : null
+    }
+
+    private async advanceToIndex(
+        index: number,
+        reason: StateChangeReason,
+        allowGapless = false
+    ): Promise<void> {
         if (!this.source) {
             throw new PlayerError("No active play source")
         }
@@ -397,22 +520,45 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
 
         const resolved = await adapter.resolveTrack(item, this.sourceContext)
 
-        await this.ensureMpvStarted()
-        this.loadToken++
-        await this.mpv.setPause(false)
-        await this.mpv.loadFile(
-            resolved.uri,
-            resolved.mpvOptions ? { mpvOptions: resolved.mpvOptions } : undefined
-        )
+        // Gapless fast path: if already streaming the same CD and the next track
+        // starts right where the current track ends, continue without seeking!
+        const nextOffset = resolved.timeOffset ?? 0
+        const isGaplessAdjacent =
+            allowGapless &&
+            Boolean(resolved.sessionKey) &&
+            this.activeSessionKey === resolved.sessionKey &&
+            this.currentTrackEndTime !== null &&
+            Math.abs(nextOffset - this.currentTrackEndTime) <= 0.5
+
+        if (isGaplessAdjacent) {
+            this.loadToken++
+            this.trackBoundaryPending = false
+            this.currentIndex = index
+            this.currentTrack = resolved.track
+            this.currentTimeOffset = nextOffset
+            this.currentTrackEndTime =
+                resolved.track.duration > 0 ? nextOffset + resolved.track.duration : null
+            this.position = Math.max(0, this.lastAbsolutePos - nextOffset)
+            this.duration = resolved.track.duration
+            this.status = "playing"
+            this.lastProgressEmitAt = Date.now()
+            this.emitState(reason)
+            return
+        }
+
+        await this.startOrSeekResolved(resolved)
 
         this.currentIndex = index
         this.currentTrack = resolved.track
-        this.currentTimeOffset = resolved.timeOffset ?? 0
         this.position = 0
         this.duration = resolved.track.duration
         this.status = "playing"
         this.lastProgressEmitAt = Date.now()
         this.emitState(reason)
+    }
+
+    private async loadIndex(index: number, reason: StateChangeReason): Promise<void> {
+        await this.advanceToIndex(index, reason, false)
     }
 
     private async handleTrackEof(tokenAtEvent: number): Promise<void> {
@@ -421,19 +567,33 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
 
         switch (this.mode) {
             case "single_once": {
+                this.loadToken++
+                this.activeSessionKey = null
+                this.currentTrackEndTime = null
+                this.trackBoundaryPending = false
+                if (this.mpvStarted) {
+                    await this.mpv.stop()
+                }
                 this.status = "stopped"
                 this.position = 0
                 this.emitState("status_change")
                 return
             }
             case "single_loop": {
-                await this.loadIndex(this.currentIndex, "track_change")
+                await this.advanceToIndex(this.currentIndex, "track_change", false)
                 return
             }
             case "sequence": {
                 if (this.currentIndex + 1 < this.playlist.length) {
-                    await this.loadIndex(this.currentIndex + 1, "track_change")
+                    await this.advanceToIndex(this.currentIndex + 1, "track_change", true)
                 } else {
+                    this.loadToken++
+                    this.activeSessionKey = null
+                    this.currentTrackEndTime = null
+                    this.trackBoundaryPending = false
+                    if (this.mpvStarted) {
+                        await this.mpv.stop()
+                    }
                     this.status = "stopped"
                     this.position = 0
                     this.emitState("status_change")
@@ -442,12 +602,12 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
             }
             case "list_loop": {
                 const nextIndex = (this.currentIndex + 1) % this.playlist.length
-                await this.loadIndex(nextIndex, "track_change")
+                await this.advanceToIndex(nextIndex, "track_change", true)
                 return
             }
             case "shuffle": {
                 const nextIndex = this.advanceShuffleNext()
-                await this.loadIndex(nextIndex, "track_change")
+                await this.advanceToIndex(nextIndex, "track_change", true)
                 return
             }
         }
@@ -510,20 +670,13 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
             // Pre-resolve the starting track before mutating state
             const resolved = await adapter.resolveTrack(prepared.items[startIndex]!, prepared.context)
 
-            await this.ensureMpvStarted()
-            this.loadToken++
-            await this.mpv.setPause(false)
-            await this.mpv.loadFile(
-                resolved.uri,
-                resolved.mpvOptions ? { mpvOptions: resolved.mpvOptions } : undefined
-            )
+            await this.startOrSeekResolved(resolved)
 
             this.source = source
             this.sourceContext = prepared.context
             this.playlist = prepared.items.slice()
             this.currentIndex = startIndex
             this.currentTrack = resolved.track
-            this.currentTimeOffset = resolved.timeOffset ?? 0
             this.position = 0
             this.duration = resolved.track.duration
             this.status = "playing"
@@ -599,6 +752,9 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
                 return this.getState()
             }
             this.loadToken++
+            this.activeSessionKey = null
+            this.currentTrackEndTime = null
+            this.trackBoundaryPending = false
             if (this.mpvStarted) {
                 await this.mpv.stop()
             }
@@ -626,6 +782,9 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
                     await this.loadIndex(this.currentIndex + 1, "track_change")
                 } else {
                     this.loadToken++
+                    this.activeSessionKey = null
+                    this.currentTrackEndTime = null
+                    this.trackBoundaryPending = false
                     if (this.mpvStarted) {
                         await this.mpv.stop()
                     }
@@ -699,8 +858,9 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
             }
             const clamped =
                 this.source === "cd" && this.duration > 0
-                    ? Math.min(position, this.duration)
+                    ? Math.min(position, Math.max(0, this.duration - 0.25))
                     : position
+            this.trackBoundaryPending = false
             await this.mpv.seek(this.currentTimeOffset + clamped)
             this.position = clamped
             this.emitProgress(true)
@@ -759,6 +919,9 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
     async dispose(): Promise<void> {
         this.loadToken++
         this.mpvStarted = false
+        this.activeSessionKey = null
+        this.currentTrackEndTime = null
+        this.trackBoundaryPending = false
         await this.mpv.dispose()
     }
 }

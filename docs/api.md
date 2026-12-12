@@ -37,6 +37,7 @@
 - [9. 背景图管理接口](#9-背景图管理接口)
   - [9.1 获取背景图列表](#91-获取背景图列表)
   - [9.2 上传背景图](#92-上传背景图)
+- [10. 歌单管理接口](#10-歌单管理接口)
 
 ---
 
@@ -54,7 +55,8 @@
   - **背景图文件**：`<STORAGE_PATH>/background/<fileHash>.<ext>`（后端按图片内容自动计算 SHA-256 命名，供客户端按需选择展示）。
   - **数据库**：`<STORAGE_PATH>/music.db`（SQLite WAL 模式），`cover` 和 `lrc` 字段存储对应的**文件名**（不含目录路径）。
   - **引用计数清理**：替换/删除封面、歌词或删除音乐时，仅当该封面/歌词文件不再被曲库中任何其他音乐引用时才会从磁盘删除。
-  - 本服务不提供下载接口，也不在服务端做列表筛选过滤（前端拿到全量列表后自行筛选）。
+  - **只读静态资源路由**：服务端额外暴露 `/static/cover/:fileName`、`/static/lyrics/:fileName`、`/static/background/:fileName` 用于前端读取封面、歌词与背景图（不暴露 `music/` 音频目录与 `music.db`）；生产环境下若存在前端构建目录（默认 `../music-center-web/dist`，可通过 `CLIENT_DIST_PATH` 配置），服务端直接托管 SPA 静态页面。
+  - 本服务不提供音频下载接口，也不在服务端做列表筛选过滤（前端拿到全量列表后自行筛选）。
 - **Hash 规范**：
   - 音乐 `hash` 为音频文件内容的 **SHA-256** 十六进制摘要（64 位 `[0-9a-fA-F]`），服务端会自动去空白并转小写。
 - **扩展名规范**：
@@ -245,10 +247,8 @@ curl -X POST \
 | `title` | `string` | 否 | 去除首尾空白后非空 | 新歌曲标题 |
 | `artist` | `string \| null` | 否 | 字符串或 `null` | 新歌手；传 `null` 清空该字段 |
 | `album` | `string \| null` | 否 | 字符串或 `null` | 新专辑；传 `null` 清空该字段 |
-| `duration` | `number` | 否 | 有限非负数字（`>= 0`） | 新时长（秒） |
-| `bitrate` | `number` | 否 | 有限非负数字（`>= 0`） | 新比特率（kbps） |
 
-> **注意**：`hash`、`ext` 不可修改；`cover` 与 `lrc` 请使用第 5 节的专用上传/删除接口管理，在 `PATCH` 中传入这些字段会返回 `400 Bad Request`。
+> **注意**：`hash`、`ext`、`duration`、`bitrate` 为音频固有属性，不可修改；`cover` 与 `lrc` 请使用第 5 节的专用上传/删除接口管理，在 `PATCH` 中传入这些字段会返回 `400 Bad Request`。
 
 #### 响应
 
@@ -663,12 +663,27 @@ curl -X PUT \
 
 ---
 
-### 8.3 CD 元数据查询与环境变量配置
+### 8.2.1 手动保存 / 覆盖光盘元数据
 
-读取音频 CD 时，服务端按以下优先级解析元数据：
-1. **本地 SQLite 缓存**（`cd_disc` / `cd_track` 表，按 MusicBrainz `discId` 命中）
-2. **在线数据源查询**（命中后自动写入 SQLite 数据库）
-3. **CD-TEXT 降级**（在线查不到、超时或禁用时读取光盘 CD-TEXT，仍无则使用 `Track 1..N`，不写入数据库）
+将用户通过关键词搜索或手动编辑的光盘专辑、艺术家及音轨信息持久化到 SQLite（`cd_disc` / `cd_track`，按当前光盘 `discId` 绑定），并立即广播最新的 `cd_status`。下次插入同一张光盘时将自动命中该缓存。
+
+- **URL**：`PUT /api/v1/cd/metadata`
+- **请求体（JSON）**：`{ "device"?: "/dev/sr0", "album"?: "专辑名", "artist"?: "歌手", "metadataSource"?: "manual | musicbrainz_search", "tracks": [{ "track": 1, "title": "曲目名", "artist"?: "歌手" }] }`
+- **响应**：`200 OK` 返回更新后的 `CdStatus`。
+
+### 8.2.2 上传 / 删除光盘封面
+
+复用 `<STORAGE_PATH>/cover/` 内容寻址存储与 `/static/cover/:fileName` 只读静态路由：
+- `PUT /api/v1/cd/cover?ext=jpg&device=...`：以 `application/octet-stream` 上传当前光盘封面，返回更新后的 `CdStatus` 并广播。
+- `DELETE /api/v1/cd/cover?device=...`：清除当前光盘封面（若无曲库或其他光盘引用则自动清理磁盘文件），返回更新后的 `CdStatus`。
+
+---
+
+### 8.3 CD 元数据解析与环境变量配置
+
+服务端不进行外网元数据查询，读取音频 CD 时按以下优先级解析元数据：
+1. **本地 SQLite 缓存**（`cd_disc` / `cd_track` 表，按 MusicBrainz `discId` 命中，由客户端通过 `PUT /api/v1/cd/metadata` 写入）
+2. **CD-TEXT 降级**（本地未缓存时读取光盘自带 CD-TEXT，仍无则使用 `Track 1..N`，不写入数据库）
 
 相关环境变量：
 
@@ -676,10 +691,6 @@ curl -X PUT \
 | --- | --- | --- |
 | `CD_DEVICE` | （自动检测） | 可选默认光驱设备路径（如 `/dev/sr0`） |
 | `CD_WATCH` | `true` | 是否开启 `udevadm monitor` 监听 USB 光驱热插拔（设为 `false` 关闭） |
-| `CD_METADATA_SOURCE` | `musicbrainz` | 在线数据源，支持 `musicbrainz`、`gnudb`、逗号分隔优先级（如 `musicbrainz,gnudb`）或 `none` |
-| `CD_METADATA_BASE_URL` | （数据源默认地址） | 单一数据源时的自定义 Base URL（可用于镜像或代理） |
-| `CD_METADATA_TIMEOUT_MS` | `5000` | 在线查询超时时间（毫秒） |
-| `CD_METADATA_USER_AGENT` | `music-center/1.0.0` | 在线查询 HTTP `User-Agent` |
 
 ---
 
@@ -752,3 +763,18 @@ curl -X POST \
   -H "Content-Type: application/octet-stream" \
   --data-binary @wallpaper.jpg
 ```
+
+---
+
+## 10. 歌单管理接口
+
+歌单与音乐为多对多关系（同一首音乐可添加到多个歌单，同一歌单内自动去重），删除曲库音乐时自动级联从所有歌单移除。
+
+- `GET /api/v1/playlists`：获取全部歌单摘要列表（含 `id`、`name`、`description?`、`trackCount`、`cover?`、`trackHashes`、`createdAt`、`updatedAt`）。
+- `GET /api/v1/playlists/:id`：获取单个歌单详情（含按 `position` 排序的完整 `tracks: MusicInfo[]`）。
+- `POST /api/v1/playlists`：创建歌单（JSON Body `{ "name": "收藏", "description": "可选简介" }`），返回 `201 Created`。
+- `PATCH /api/v1/playlists/:id`：修改歌单名称或简介（JSON Body `{ "name"?, "description"?: string | null }`）。
+- `DELETE /api/v1/playlists/:id`：删除歌单，返回 `{ "deleted": true, "id": "<id>" }`。
+- `POST /api/v1/playlists/:id/tracks`：批量添加歌曲到歌单（JSON Body `{ "hashes": ["<hash1>", "<hash2>"] }`），返回更新后的歌单详情。
+- `DELETE /api/v1/playlists/:id/tracks/:hash`：从歌单移除指定歌曲，返回更新后的歌单详情。
+- `PUT /api/v1/playlists/:id/tracks/order`：重排歌单内歌曲顺序（JSON Body `{ "hashes": ["<hash2>", "<hash1>"] }`），返回更新后的歌单详情。
