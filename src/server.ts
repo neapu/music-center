@@ -1,3 +1,5 @@
+import fs from "node:fs"
+import path from "node:path"
 import { createApp } from "./app.js"
 import { env } from "./config/env.js"
 import { CdTrackSource, cdService } from "./services/cd.js"
@@ -42,6 +44,13 @@ const app = createApp()
 
 const server = app.listen(env.port, () => {
     console.log(`Server running on port ${env.port}`)
+    console.log(`Storage path: ${env.storagePath}`)
+    const indexHtmlPath = path.join(env.clientDistPath, "index.html")
+    if (fs.existsSync(indexHtmlPath)) {
+        console.log(`Web UI static hosting enabled: ${env.clientDistPath}`)
+    } else {
+        console.log(`Web UI static hosting disabled (not found: ${indexHtmlPath})`)
+    }
 })
 
 const playerWs = attachPlayerWebSocket(server, playerService, "/ws/player", cdService)

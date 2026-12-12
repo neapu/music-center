@@ -39,8 +39,27 @@ export function createApp(serviceOrDeps?: MusicService | ApiRouterDeps) {
     if (clientDistPath) {
         const indexHtmlPath = path.join(clientDistPath, "index.html")
         if (fs.existsSync(indexHtmlPath)) {
-            app.use(express.static(clientDistPath))
+            const assetsDir = path.join(clientDistPath, "assets")
+            if (fs.existsSync(assetsDir)) {
+                app.use(
+                    "/assets",
+                    express.static(assetsDir, {
+                        maxAge: "365d",
+                        immutable: true,
+                    })
+                )
+            }
+            app.use(
+                express.static(clientDistPath, {
+                    setHeaders(res, filePath) {
+                        if (path.basename(filePath) === "index.html") {
+                            res.setHeader("Cache-Control", "no-cache")
+                        }
+                    },
+                })
+            )
             app.get(/^(?!\/(?:api|static|ws)(?:\/|$)).*/, (_req, res) => {
+                res.setHeader("Cache-Control", "no-cache")
                 res.sendFile(indexHtmlPath)
             })
         }

@@ -38,7 +38,51 @@
 
 ---
 
-## 快速开始
+## 一键生产部署与升级
+
+提供自包含的部署脚本 [`scripts/deploy.sh`](./scripts/deploy.sh)，自动检查环境、拉取前后端仓库并编译、生成 `.env` 配置并注册 `systemd` 用户服务（重复运行即可原地升级或切换版本，且自动保留 `.env` 与数据目录）。
+
+### 从 GitHub 部署
+
+```bash
+# 部署默认版本（master）
+curl -fsSL https://raw.githubusercontent.com/neapu/music-center/master/scripts/deploy.sh | bash
+
+# 指定前后端统一版本 Tag（如 v1.0.0）
+curl -fsSL https://raw.githubusercontent.com/neapu/music-center/v1.0.0/scripts/deploy.sh | bash -s -- --version v1.0.0
+
+# 分别指定前后端版本与端口
+curl -fsSL https://raw.githubusercontent.com/neapu/music-center/master/scripts/deploy.sh | bash -s -- \
+  --server-version v1.0.0 \
+  --web-version v1.0.1 \
+  --port 8080
+```
+
+### 从 Gitee 部署（国内网络推荐）
+
+```bash
+# 从 Gitee 部署指定版本 Tag
+curl -fsSL https://gitee.com/neapu/music-center/raw/master/scripts/deploy.sh | bash -s -- --source gitee --version v1.0.0
+
+# 从 Gitee 部署默认 master
+curl -fsSL https://gitee.com/neapu/music-center/raw/master/scripts/deploy.sh | bash -s -- --source gitee
+```
+
+### 常用运维与安全卸载
+
+```bash
+# 查看运行状态 / 实时日志 / 重启
+systemctl --user status music-center.service
+journalctl --user -u music-center.service -f
+systemctl --user restart music-center.service
+
+# 安全卸载（仅移除程序与 systemd 服务，默认保留 ~/.local/music-center 数据目录）
+bash ~/.local/share/music-center/music-center/scripts/uninstall.sh
+```
+
+---
+
+## 本地开发与手动构建
 
 ### 安装依赖
 
