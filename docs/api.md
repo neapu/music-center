@@ -25,6 +25,11 @@
 - [6. 系统与健康检查接口](#6-系统与健康检查接口)
   - [6.1 健康检查](#61-健康检查)
   - [6.2 获取系统信息](#62-获取系统信息)
+- [7. 播放控制 WebSocket 协议](#7-播放控制-websocket-协议)
+  - [7.1 连接与广播约定](#71-连接与广播约定)
+  - [7.2 客户端控制指令](#72-客户端控制指令)
+  - [7.3 服务端推送消息](#73-服务端推送消息)
+  - [7.4 播放模式说明](#74-播放模式说明)
 
 ---
 
@@ -411,3 +416,128 @@ curl -X PUT \
   }
 }
 ```
+
+---
+
+## 7. 播放控制 WebSocket 协议
+
+播放后端基于 `mpv` JSON IPC 驱动，通过 WebSocket 提供实时控制与状态推送，协议已兼容后续 CD 播放（`source: "cd"`）扩展。
+
+### 7.1 连接与广播约定
+
+- **连接地址**：`ws://localhost:3000/ws/player`（与 HTTP 服务共用端口）
+- **消息格式**：UTF-8 JSON 文本帧
+- **多客户端同步**：
+  - 新客户端连接成功后，服务端立即单播一次当前完整状态快照（`type: "state"`, `reason: "connect"`）。
+  - 任一客户端触发的状态变化（切歌、播放/暂停/停止、切换模式、音量/静音变更）以及播放进度都会广播给所有已连接客户端。
+- **请求关联（可选）**：客户端可在任意控制指令中携带 `requestId` 字符串，服务端执行成功后单播 `{ "type": "ack", "requestId": "...", "action": "..." }`，失败时单播带相同 `requestId` 的 `error` 消息。
+
+### 7.2 客户端控制指令
+
+| `action` | 参数 | 说明 |
+| --- | --- | --- |
+| `play` | `source?: "library" \| "cd"`（默认 `"library"`）<br>`playlist?: Array<string \| number>`（`library` 必填歌曲 `hash` 数组；未来 `cd` 为音轨号数组或省略）<br>`index?: number`（默认 `0`）<br>`device?: string`（仅未来 `cd` 可选） | 设置播放源与播放列表，并从 `index` 对应曲目开头开始播放；当前版本收到 `source: "cd"` 会返回 `CD playback is not supported yet` |
+| `pause` | 无 | 暂停播放 |
+| `resume` | 无 | 恢复播放（若当前为 `stopped` 且有播放列表，则从当前 `currentIndex` 重新播放） |
+| `toggle` | 无 | 播放/暂停切换 |
+| `stop` | 无 | 停止播放（进度归零，保留当前播放列表与索引） |
+| `next` | 无 | 手动切到下一首 |
+| `prev` | 无 | 手动切到上一首（随机模式下回到洗牌队列上一首） |
+| `jump` | `index: number` | 切换到当前播放列表中的指定索引并播放 |
+| `seek` | `position: number` | 跳转到当前曲目的指定秒数（`>= 0`） |
+| `setMode` | `mode: PlayMode` | 切换播放模式：`sequence` \| `list_loop` \| `single_loop` \| `shuffle` \| `single_once` |
+| `setVolume` | `volume: number` | 设置音量（`0` ~ `100`） |
+| `setMute` | `muted: boolean` | 设置静音开关 |
+| `getState` | 无 | 主动拉取一次当前完整状态快照（单播返回，`reason: "sync"`） |
+
+示例：请求播放本地曲库列表并从第 2 首开始：
+
+```json
+{
+  "action": "play",
+  "requestId": "req-1",
+  "playlist": [
+    "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+    "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+  ],
+  "index": 1
+}
+```
+
+### 7.3 服务端推送消息
+
+#### `state`（完整状态快照）
+
+```json
+{
+  "type": "state",
+  "reason": "connect | play | track_change | status_change | mode_change | volume_change | sync",
+  "data": {
+    "status": "idle | playing | paused | stopped",
+    "source": "library | cd | null",
+    "mode": "sequence | list_loop | single_loop | shuffle | single_once",
+    "playlist": ["<hash1>", "<hash2>"],
+    "currentIndex": 0,
+    "currentTrack": {
+      "source": "library",
+      "hash": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+      "ext": "flac",
+      "title": "夜曲",
+      "artist": "周杰伦",
+      "album": "十一月的萧邦",
+      "duration": 226.5,
+      "bitrate": 1411
+    },
+    "position": 12.34,
+    "duration": 226.5,
+    "volume": 100,
+    "muted": false
+  }
+}
+```
+
+> 后续接入 CD 播放时，`source` 为 `"cd"`，`playlist` 为音轨号数组（如 `[1, 2, 3]`），`currentTrack` 为 `{ source: "cd", track, device?, discId?, title?, artist?, album?, duration }`。
+
+#### `progress`（播放进度推送）
+
+播放过程中按 `PROGRESS_INTERVAL_MS`（默认 `500ms`）节流推送，`seek` 后立即推送：
+
+```json
+{
+  "type": "progress",
+  "data": {
+    "position": 12.84,
+    "duration": 226.5
+  }
+}
+```
+
+#### `ack`（指令确认，仅当请求携带 `requestId` 时单播返回）
+
+```json
+{
+  "type": "ack",
+  "requestId": "req-1",
+  "action": "play"
+}
+```
+
+#### `error`（错误消息）
+
+```json
+{
+  "type": "error",
+  "requestId": "req-1",
+  "message": "Music not found: <hash>"
+}
+```
+
+### 7.4 播放模式说明
+
+| 模式值 | 名称 | 自然播完（EOF） | 手动 `next` / `prev` |
+| --- | --- | --- | --- |
+| `sequence` | 顺序播放 | 播放下一首；末尾曲目播完后进入 `stopped` | `next` 到末尾停止；`prev` 在开头重播首曲 |
+| `list_loop` | 列表循环 | 播完末尾自动回绕到第 0 首 | 首尾循环切换 |
+| `single_loop` | 单曲循环 | 自动重播当前曲目 | 手动切歌按列表首尾循环切换 |
+| `shuffle` | 随机播放 | 按洗牌队列播放，每轮播完重新洗牌（多首时不连续重复） | 按洗牌队列前后切换 |
+| `single_once` | 播完当前曲目停止 | 当前曲目播完后进入 `stopped` | 手动切歌按列表首尾循环切换 |
