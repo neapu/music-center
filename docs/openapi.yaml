@@ -16,6 +16,8 @@ tags:
     description: 封面与歌词的独立上传与删除
   - name: System
     description: 健康检查与系统信息
+  - name: CD
+    description: USB 光驱检测、光盘元数据与弹出控制
 
 paths:
   /api/v1/music:
@@ -356,6 +358,69 @@ paths:
               schema:
                 $ref: "#/components/schemas/SysInfoResponse"
 
+  /api/v1/cd:
+    get:
+      tags: [CD]
+      summary: 获取光驱与光盘音轨状态
+      description: 检测 USB 光驱连接状态、光盘状态及音轨列表（优先查库，未命中则在线查询并写库，查不到降级读取 CD-TEXT）。无光驱时返回 200 且 connected=false。
+      operationId: getCdStatus
+      parameters:
+        - name: device
+          in: query
+          required: false
+          description: 指定光驱路径（如 /dev/sr0），省略时自动选首个已连接光驱
+          schema:
+            type: string
+        - name: refresh
+          in: query
+          required: false
+          description: 是否强制重新探测光盘并重新查询在线元数据
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: 当前光驱与光盘状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CdStatusResponse"
+
+  /api/v1/cd/eject:
+    post:
+      tags: [CD]
+      summary: 弹出光盘
+      description: 若正在播放目标光驱则先停止播放，再弹出光盘。
+      operationId: ejectCd
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                device:
+                  type: string
+                  example: /dev/sr0
+      responses:
+        "200":
+          description: 弹出成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ejected, device]
+                properties:
+                  ejected:
+                    type: boolean
+                    const: true
+                  device:
+                    type: string
+                    example: /dev/sr0
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
 components:
   schemas:
     Sha256Hash:
@@ -518,6 +583,85 @@ components:
       properties:
         error:
           type: string
+
+    CdDriveInfo:
+      type: object
+      required: [device, hasDisc, hasAudio, audioTrackCount]
+      properties:
+        device:
+          type: string
+          example: /dev/sr0
+        vendor:
+          type: string
+        model:
+          type: string
+        transport:
+          type: string
+          example: usb
+        hasDisc:
+          type: boolean
+        hasAudio:
+          type: boolean
+        audioTrackCount:
+          type: integer
+          minimum: 0
+
+    CdTrackDetail:
+      type: object
+      required: [source, track, startTime, duration]
+      properties:
+        source:
+          type: string
+          const: cd
+        track:
+          type: integer
+          minimum: 1
+        device:
+          type: string
+        discId:
+          type: string
+        title:
+          type: string
+        artist:
+          type: string
+        album:
+          type: string
+        startTime:
+          type: number
+          minimum: 0
+        duration:
+          type: number
+          minimum: 0
+
+    CdStatusResponse:
+      type: object
+      required: [connected, drives, activeDevice, hasDisc, hasAudio, discId, tracks]
+      properties:
+        connected:
+          type: boolean
+        drives:
+          type: array
+          items:
+            $ref: "#/components/schemas/CdDriveInfo"
+        activeDevice:
+          type: ["string", "null"]
+        hasDisc:
+          type: boolean
+        hasAudio:
+          type: boolean
+        discId:
+          type: ["string", "null"]
+        album:
+          type: string
+        artist:
+          type: string
+        metadataSource:
+          type: string
+          example: musicbrainz
+        tracks:
+          type: array
+          items:
+            $ref: "#/components/schemas/CdTrackDetail"
           example: Invalid SHA-256 hash
 
   responses:

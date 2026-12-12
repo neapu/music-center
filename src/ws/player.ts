@@ -1,6 +1,7 @@
 import type { Server } from "node:http"
 import { WebSocket, WebSocketServer } from "ws"
 import type { RawData } from "ws"
+import type { CdService, CdStatus } from "../services/cd.js"
 import { PlayerError, playerService } from "../services/player.js"
 import type {
     PlayMode,
@@ -46,7 +47,8 @@ function rawDataToString(data: RawData): string {
 export function attachPlayerWebSocket(
     server: Server,
     service: PlayerService = playerService,
-    path = "/ws/player"
+    path = "/ws/player",
+    cd?: CdService
 ): PlayerWebSocketHandle {
     const wss = new WebSocketServer({ server, path })
 
@@ -81,9 +83,17 @@ export function attachPlayerWebSocket(
         })
     }
 
+    const onCdChange = (status: CdStatus) => {
+        broadcast({
+            type: "cd_status",
+            data: status,
+        })
+    }
+
     service.on("state", onState)
     service.on("progress", onProgress)
     service.on("error", onError)
+    cd?.on("change", onCdChange)
 
     wss.on("connection", (ws) => {
         sendJson(ws, {
@@ -93,7 +103,7 @@ export function attachPlayerWebSocket(
         })
 
         ws.on("message", (raw) => {
-            void handleMessage(ws, raw, service)
+            void handleMessage(ws, raw, service, cd)
         })
     })
 
@@ -103,6 +113,7 @@ export function attachPlayerWebSocket(
             service.off("state", onState)
             service.off("progress", onProgress)
             service.off("error", onError)
+            cd?.off("change", onCdChange)
 
             for (const client of wss.clients) {
                 client.close(1001, "Server shutting down")
@@ -118,7 +129,8 @@ export function attachPlayerWebSocket(
 async function handleMessage(
     ws: WebSocket,
     raw: RawData,
-    service: PlayerService
+    service: PlayerService,
+    cd?: CdService
 ): Promise<void> {
     let parsed: unknown
     try {
@@ -202,6 +214,18 @@ async function handleMessage(
                     data: service.getState(),
                 })
                 break
+            case "getCdStatus": {
+                if (!cd) {
+                    throw new PlayerError("CD service is not available")
+                }
+                const device = typeof msg.device === "string" ? msg.device : undefined
+                const status = await cd.getStatus(device)
+                sendJson(ws, {
+                    type: "cd_status",
+                    data: status,
+                })
+                break
+            }
             default:
                 throw new PlayerError(`Unknown action: ${action}`)
         }

@@ -69,6 +69,7 @@ export interface PreparedPlaylist {
 export interface ResolvedTrack {
     uri: string
     mpvOptions?: Record<string, string>
+    timeOffset?: number
     track: TrackInfo
 }
 
@@ -212,6 +213,7 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
     private currentTrack: TrackInfo | null = null
     private position = 0
     private duration = 0
+    private currentTimeOffset = 0
     private volume = 100
     private muted = false
 
@@ -241,6 +243,12 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
 
     registerSource(adapter: TrackSourceAdapter): void {
         this.sources.set(adapter.source, adapter)
+    }
+
+    getActiveCdDevice(): string | null {
+        if (this.source !== "cd") return null
+        if (this.status !== "playing" && this.status !== "paused") return null
+        return typeof this.sourceContext?.device === "string" ? this.sourceContext.device : null
     }
 
     getState(): PlayerState {
@@ -289,7 +297,7 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
     private bindMpvEvents(): void {
         this.mpv.on("time-pos", (pos) => {
             if (!Number.isFinite(pos) || pos < 0) return
-            this.position = pos
+            this.position = Math.max(0, pos - this.currentTimeOffset)
             if (this.status === "playing") {
                 this.emitProgress(false)
             }
@@ -297,7 +305,9 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
 
         this.mpv.on("duration", (dur) => {
             if (Number.isFinite(dur) && dur >= 0) {
-                this.duration = dur
+                if (this.source !== "cd" || this.duration <= 0) {
+                    this.duration = dur
+                }
             }
         })
 
@@ -397,6 +407,7 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
 
         this.currentIndex = index
         this.currentTrack = resolved.track
+        this.currentTimeOffset = resolved.timeOffset ?? 0
         this.position = 0
         this.duration = resolved.track.duration
         this.status = "playing"
@@ -512,6 +523,7 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
             this.playlist = prepared.items.slice()
             this.currentIndex = startIndex
             this.currentTrack = resolved.track
+            this.currentTimeOffset = resolved.timeOffset ?? 0
             this.position = 0
             this.duration = resolved.track.duration
             this.status = "playing"
@@ -685,8 +697,12 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
             if (this.status !== "playing" && this.status !== "paused") {
                 throw new PlayerError("Cannot seek when player is not active")
             }
-            await this.mpv.seek(position)
-            this.position = position
+            const clamped =
+                this.source === "cd" && this.duration > 0
+                    ? Math.min(position, this.duration)
+                    : position
+            await this.mpv.seek(this.currentTimeOffset + clamped)
+            this.position = clamped
             this.emitProgress(true)
             return this.getState()
         })

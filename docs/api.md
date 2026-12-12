@@ -30,6 +30,10 @@
   - [7.2 客户端控制指令](#72-客户端控制指令)
   - [7.3 服务端推送消息](#73-服务端推送消息)
   - [7.4 播放模式说明](#74-播放模式说明)
+- [8. CD 光驱与光盘接口](#8-cd-光驱与光盘接口)
+  - [8.1 获取光驱与光盘音轨状态](#81-获取光驱与光盘音轨状态)
+  - [8.2 弹出光盘](#82-弹出光盘)
+  - [8.3 CD 元数据查询与环境变量配置](#83-cd-元数据查询与环境变量配置)
 
 ---
 
@@ -436,7 +440,7 @@ curl -X PUT \
 
 | `action` | 参数 | 说明 |
 | --- | --- | --- |
-| `play` | `source?: "library" \| "cd"`（默认 `"library"`）<br>`playlist?: Array<string \| number>`（`library` 必填歌曲 `hash` 数组；未来 `cd` 为音轨号数组或省略）<br>`index?: number`（默认 `0`）<br>`device?: string`（仅未来 `cd` 可选） | 设置播放源与播放列表，并从 `index` 对应曲目开头开始播放；当前版本收到 `source: "cd"` 会返回 `CD playback is not supported yet` |
+| `play` | `source?: "library" \| "cd"`（默认 `"library"`）<br>`playlist?: Array<string \| number>`（`library` 必填歌曲 `hash` 数组；`cd` 为音轨号数组，省略则默认整盘所有音频音轨 `[1..N]`）<br>`index?: number`（默认 `0`）<br>`device?: string`（`cd` 可选，省略自动选择首个已连接光驱） | 设置播放源与播放列表，并从 `index` 对应曲目开头开始播放；无光驱或无音频盘时返回明确错误且不影响当前播放 |
 | `pause` | 无 | 暂停播放 |
 | `resume` | 无 | 恢复播放（若当前为 `stopped` 且有播放列表，则从当前 `currentIndex` 重新播放） |
 | `toggle` | 无 | 播放/暂停切换 |
@@ -449,6 +453,7 @@ curl -X PUT \
 | `setVolume` | `volume: number` | 设置音量（`0` ~ `100`） |
 | `setMute` | `muted: boolean` | 设置静音开关 |
 | `getState` | 无 | 主动拉取一次当前完整状态快照（单播返回，`reason: "sync"`） |
+| `getCdStatus` | `device?: string`（可选） | 主动拉取一次当前光驱与光盘状态（单播返回 `cd_status`） |
 
 示例：请求播放本地曲库列表并从第 2 首开始：
 
@@ -532,6 +537,38 @@ curl -X PUT \
 }
 ```
 
+#### `cd_status`（USB 光驱热插拔 / 光盘变更推送）
+
+当 USB 光驱插入、拔出或光盘放入/弹出时广播给所有客户端（结构与 `GET /api/v1/cd` 相同）：
+
+```json
+{
+  "type": "cd_status",
+  "data": {
+    "connected": true,
+    "drives": [
+      {
+        "device": "/dev/sr0",
+        "vendor": "ASUS",
+        "model": "SDRW-08D2S-U",
+        "transport": "usb",
+        "hasDisc": true,
+        "hasAudio": true,
+        "audioTrackCount": 12
+      }
+    ],
+    "activeDevice": "/dev/sr0",
+    "hasDisc": true,
+    "hasAudio": true,
+    "discId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "album": "十一月的萧邦",
+    "artist": "周杰伦",
+    "metadataSource": "musicbrainz",
+    "tracks": []
+  }
+}
+```
+
 ### 7.4 播放模式说明
 
 | 模式值 | 名称 | 自然播完（EOF） | 手动 `next` / `prev` |
@@ -541,3 +578,101 @@ curl -X PUT \
 | `single_loop` | 单曲循环 | 自动重播当前曲目 | 手动切歌按列表首尾循环切换 |
 | `shuffle` | 随机播放 | 按洗牌队列播放，每轮播完重新洗牌（多首时不连续重复） | 按洗牌队列前后切换 |
 | `single_once` | 播完当前曲目停止 | 当前曲目播完后进入 `stopped` | 手动切歌按列表首尾循环切换 |
+
+---
+
+## 8. CD 光驱与光盘接口
+
+### 8.1 获取光驱与光盘音轨状态
+
+检测当前连接的 USB 光驱、光盘状态及音频音轨列表。未连接光驱时正常返回 `200 OK` 且 `connected: false`，不报错。
+
+- **URL**：`GET /api/v1/cd`
+- **Query 参数**：
+  - `device`（可选）：指定光驱路径（如 `/dev/sr0`）；省略时默认取首个检测到的光驱（或 `CD_DEVICE`）。
+  - `refresh`（可选，`true` / `1`）：强制重新探测光盘并重新查询在线元数据。
+
+#### 响应（`200 OK`，无光驱）
+
+```json
+{
+  "connected": false,
+  "drives": [],
+  "activeDevice": null,
+  "hasDisc": false,
+  "hasAudio": false,
+  "discId": null,
+  "tracks": []
+}
+```
+
+#### 响应（`200 OK`，有音频 CD）
+
+```json
+{
+  "connected": true,
+  "drives": [
+    {
+      "device": "/dev/sr0",
+      "vendor": "ASUS",
+      "model": "SDRW-08D2S-U",
+      "transport": "usb",
+      "hasDisc": true,
+      "hasAudio": true,
+      "audioTrackCount": 2
+    }
+  ],
+  "activeDevice": "/dev/sr0",
+  "hasDisc": true,
+  "hasAudio": true,
+  "discId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "album": "十一月的萧邦",
+  "artist": "周杰伦",
+  "metadataSource": "musicbrainz",
+  "tracks": [
+    {
+      "source": "cd",
+      "track": 1,
+      "device": "/dev/sr0",
+      "discId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "title": "夜曲",
+      "artist": "周杰伦",
+      "album": "十一月的萧邦",
+      "startTime": 0,
+      "duration": 226.5
+    }
+  ]
+}
+```
+
+---
+
+### 8.2 弹出光盘
+
+弹出指定（或默认首个）光驱的光盘。若当前正在播放该光驱，服务端会先停止播放再执行弹出。
+
+- **URL**：`POST /api/v1/cd/eject`
+- **请求体（可选 JSON）**：`{ "device": "/dev/sr0" }`
+- **响应**：
+  - `200 OK`：`{ "ejected": true, "device": "/dev/sr0" }`
+  - `404 Not Found`：未检测到光驱或指定光驱不存在
+
+---
+
+### 8.3 CD 元数据查询与环境变量配置
+
+读取音频 CD 时，服务端按以下优先级解析元数据：
+1. **本地 SQLite 缓存**（`cd_disc` / `cd_track` 表，按 MusicBrainz `discId` 命中）
+2. **在线数据源查询**（命中后自动写入 SQLite 数据库）
+3. **CD-TEXT 降级**（在线查不到、超时或禁用时读取光盘 CD-TEXT，仍无则使用 `Track 1..N`，不写入数据库）
+
+相关环境变量：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CD_DEVICE` | （自动检测） | 可选默认光驱设备路径（如 `/dev/sr0`） |
+| `CD_WATCH` | `true` | 是否开启 `udevadm monitor` 监听 USB 光驱热插拔（设为 `false` 关闭） |
+| `CD_METADATA_SOURCE` | `musicbrainz` | 在线数据源，支持 `musicbrainz`、`gnudb`、逗号分隔优先级（如 `musicbrainz,gnudb`）或 `none` |
+| `CD_METADATA_BASE_URL` | （数据源默认地址） | 单一数据源时的自定义 Base URL（可用于镜像或代理） |
+| `CD_METADATA_TIMEOUT_MS` | `5000` | 在线查询超时时间（毫秒） |
+| `CD_METADATA_USER_AGENT` | `music-center/1.0.0` | 在线查询 HTTP `User-Agent` |
