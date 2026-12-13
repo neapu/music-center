@@ -216,7 +216,7 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
     private position = 0
     private duration = 0
     private currentTimeOffset = 0
-    private volume = 100
+    private volume = 50
     private muted = false
 
     private shuffleOrder: number[] = []
