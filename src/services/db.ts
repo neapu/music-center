@@ -658,6 +658,13 @@ export class DbService {
         return this.getPlaylist(id)
     }
 
+    listPlaylistIdsByMusicHash(hash: string): string[] {
+        const rows = this.db
+            .prepare("SELECT DISTINCT playlist_id FROM playlist_track WHERE music_hash = ?")
+            .all(hash) as unknown as Array<{ playlist_id: string }>
+        return rows.map((r) => r.playlist_id)
+    }
+
     close(): void {
         this.db.close()
     }

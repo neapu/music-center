@@ -3,8 +3,11 @@ import path from "node:path"
 import { createApp } from "./app.js"
 import { env } from "./config/env.js"
 import { CdTrackSource, cdService } from "./services/cd.js"
+import type { CdStatus } from "./services/cd.js"
 import { dbService } from "./services/db.js"
+import type { MusicInfo } from "./services/db.js"
 import { playerService } from "./services/player.js"
+import { syncEventBus } from "./services/sync-events.js"
 import { attachPlayerWebSocket } from "./ws/player.js"
 
 playerService.registerSource(new CdTrackSource(cdService))
@@ -15,12 +18,7 @@ const onCdRemoved = (device: string) => {
     })
 }
 
-const onCdChange = (status: {
-    activeDevice: string | null
-    hasDisc: boolean
-    hasAudio: boolean
-    discId: string | null
-}) => {
+const onCdChange = (status: CdStatus) => {
     const currentCd = playerService.getCurrentCdInfo()
     if (!currentCd) return
     const sameDevice =
@@ -30,11 +28,18 @@ const onCdChange = (status: {
         void playerService.resetCdSession(currentCd.device ?? undefined).catch((err: unknown) => {
             console.error("Error resetting CD playback after disc change:", err)
         })
+        return
     }
+    playerService.syncCdMetadata(status)
+}
+
+const onMusicUpdated = (music: MusicInfo) => {
+    playerService.syncLibraryTrackMetadata(music)
 }
 
 cdService.on("removed", onCdRemoved)
 cdService.on("change", onCdChange)
+syncEventBus.on("music_updated", onMusicUpdated)
 
 if (env.cdWatch) {
     cdService.startWatching()
@@ -53,7 +58,7 @@ const server = app.listen(env.port, () => {
     }
 })
 
-const playerWs = attachPlayerWebSocket(server, playerService, "/ws/player", cdService)
+const playerWs = attachPlayerWebSocket(server, playerService, ["/ws", "/ws/player"], cdService, syncEventBus)
 
 let shuttingDown = false
 async function shutdown(signal: string) {
@@ -63,6 +68,7 @@ async function shutdown(signal: string) {
 
     cdService.off("removed", onCdRemoved)
     cdService.off("change", onCdChange)
+    syncEventBus.off("music_updated", onMusicUpdated)
     cdService.stopWatching()
 
     try {

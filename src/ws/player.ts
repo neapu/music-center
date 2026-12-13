@@ -1,4 +1,5 @@
-import type { Server } from "node:http"
+import type { IncomingMessage as HttpIncomingMessage, Server } from "node:http"
+import type { Duplex } from "node:stream"
 import { WebSocket, WebSocketServer } from "ws"
 import type { RawData } from "ws"
 import type { CdService, CdStatus } from "../services/cd.js"
@@ -12,6 +13,8 @@ import type {
     PlayerStateEvent,
     PlaylistItem,
 } from "../services/player.js"
+import { SyncEventBus, syncEventBus } from "../services/sync-events.js"
+import type { SyncEventMessage } from "../services/sync-events.js"
 
 export interface PlayerWebSocketHandle {
     wss: WebSocketServer
@@ -47,10 +50,33 @@ function rawDataToString(data: RawData): string {
 export function attachPlayerWebSocket(
     server: Server,
     service: PlayerService = playerService,
-    path = "/ws/player",
-    cd?: CdService
+    paths: string | string[] = ["/ws", "/ws/player"],
+    cd?: CdService,
+    syncEvents: SyncEventBus = syncEventBus
 ): PlayerWebSocketHandle {
-    const wss = new WebSocketServer({ server, path })
+    const allowedPaths = new Set(Array.isArray(paths) ? paths : [paths])
+    const wss = new WebSocketServer({ noServer: true })
+
+    const onUpgrade = (req: HttpIncomingMessage, socket: Duplex, head: Buffer) => {
+        let pathname = "/"
+        try {
+            pathname = new URL(req.url ?? "/", "http://localhost").pathname
+        } catch {
+            socket.destroy()
+            return
+        }
+
+        if (!allowedPaths.has(pathname)) {
+            socket.destroy()
+            return
+        }
+
+        wss.handleUpgrade(req, socket, head, (ws) => {
+            wss.emit("connection", ws, req)
+        })
+    }
+
+    server.on("upgrade", onUpgrade)
 
     const broadcast = (payload: unknown) => {
         const serialized = JSON.stringify(payload)
@@ -90,16 +116,27 @@ export function attachPlayerWebSocket(
         })
     }
 
+    const onSyncEvent = (event: SyncEventMessage) => {
+        broadcast(event)
+    }
+
     service.on("state", onState)
     service.on("progress", onProgress)
     service.on("error", onError)
     cd?.on("change", onCdChange)
+    syncEvents.on("event", onSyncEvent)
 
     wss.on("connection", (ws) => {
         sendJson(ws, {
             type: "state",
             reason: "connect",
             data: service.getState(),
+        })
+        sendJson(ws, {
+            type: "sync_meta",
+            data: {
+                revision: syncEvents.getRevision(),
+            },
         })
 
         ws.on("message", (raw) => {
@@ -110,10 +147,12 @@ export function attachPlayerWebSocket(
     return {
         wss,
         async close(): Promise<void> {
+            server.off("upgrade", onUpgrade)
             service.off("state", onState)
             service.off("progress", onProgress)
             service.off("error", onError)
             cd?.off("change", onCdChange)
+            syncEvents.off("event", onSyncEvent)
 
             for (const client of wss.clients) {
                 client.close(1001, "Server shutting down")

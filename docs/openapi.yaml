@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Music Center API
-  version: 1.0.0
+  version: 2.0.0
   description: |
     Music Center 后端服务接口规范，提供音乐二进制流上传（服务端 SHA-256 校验）、
     封面与歌词独立上传/删除、全量/单曲查询、元数据修改、删除以及系统健康检查能力。

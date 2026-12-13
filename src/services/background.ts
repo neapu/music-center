@@ -7,6 +7,7 @@ import { pipeline } from "node:stream/promises"
 import { env } from "../config/env.js"
 import { HttpError } from "../errors.js"
 import { normalizeExt } from "./music.js"
+import { SyncEventBus, syncEventBus } from "./sync-events.js"
 
 export interface BackgroundInfo {
     fileName: string
@@ -44,9 +45,14 @@ function parseFileName(fileName: string): { hash: string; ext: string } {
 
 export class BackgroundService {
     private readonly backgroundDir: string
+    private readonly syncEvents: SyncEventBus
 
-    constructor(storagePath: string = env.storagePath) {
+    constructor(
+        storagePath: string = env.storagePath,
+        syncEvents: SyncEventBus = syncEventBus
+    ) {
         this.backgroundDir = path.join(storagePath, "background")
+        this.syncEvents = syncEvents
         fs.mkdirSync(this.backgroundDir, { recursive: true })
     }
 
@@ -118,14 +124,18 @@ export class BackgroundService {
             }
 
             const stat = await fs.promises.stat(finalPath)
+            const info: BackgroundInfo = {
+                fileName,
+                hash,
+                ext,
+                size: stat.size,
+                createdAt: Math.trunc(stat.mtimeMs),
+            }
+            if (created) {
+                this.syncEvents.emitBackgroundCreated(info)
+            }
             return {
-                info: {
-                    fileName,
-                    hash,
-                    ext,
-                    size: stat.size,
-                    createdAt: Math.trunc(stat.mtimeMs),
-                },
+                info,
                 created,
             }
         } catch (err) {

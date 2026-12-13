@@ -310,6 +310,73 @@ export class PlayerService extends EventEmitter<PlayerEvents> {
         })
     }
 
+    syncLibraryTrackMetadata(music: MusicInfo): void {
+        if (this.source !== "library" || !this.currentTrack || this.currentTrack.source !== "library") {
+            return
+        }
+        if (this.currentTrack.hash !== music.hash) {
+            return
+        }
+        this.currentTrack = {
+            source: "library",
+            ...music,
+        }
+        this.emitState("sync")
+    }
+
+    syncCdMetadata(status: {
+        activeDevice: string | null
+        discId: string | null
+        album?: string
+        artist?: string
+        cover?: string
+        tracks: Array<{
+            track: number
+            title?: string
+            artist?: string
+            album?: string
+            cover?: string
+        }>
+    }): void {
+        if (this.source !== "cd" || !this.currentTrack || this.currentTrack.source !== "cd") {
+            return
+        }
+        const current = this.currentTrack
+        const currentDevice =
+            typeof this.sourceContext?.device === "string"
+                ? this.sourceContext.device
+                : current.device
+        if (status.activeDevice && currentDevice && status.activeDevice !== currentDevice) {
+            return
+        }
+        if (status.discId && current.discId && status.discId !== current.discId) {
+            return
+        }
+        const matched = status.tracks.find((t) => t.track === current.track)
+        const nextTrack: CdTrack = {
+            ...current,
+            title: matched?.title ?? current.title,
+            artist: matched?.artist ?? status.artist,
+            album: matched?.album ?? status.album,
+            cover: matched?.cover ?? status.cover,
+        }
+        if (nextTrack.artist === undefined) delete nextTrack.artist
+        if (nextTrack.album === undefined) delete nextTrack.album
+        if (nextTrack.cover === undefined) delete nextTrack.cover
+
+        if (
+            nextTrack.title === current.title &&
+            nextTrack.artist === current.artist &&
+            nextTrack.album === current.album &&
+            nextTrack.cover === current.cover
+        ) {
+            return
+        }
+
+        this.currentTrack = nextTrack
+        this.emitState("sync")
+    }
+
     getState(): PlayerState {
         return {
             status: this.status,

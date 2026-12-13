@@ -433,11 +433,12 @@ curl -X PUT \
 
 ### 7.1 连接与广播约定
 
-- **连接地址**：`ws://localhost:3000/ws/player`（与 HTTP 服务共用端口）
+- **连接地址**：`ws://localhost:3000/ws`（与 HTTP 服务共用端口；同时保留旧路径 `/ws/player` 作为兼容别名，与 `/ws` 共享同一广播连接池）
 - **消息格式**：UTF-8 JSON 文本帧
 - **多客户端同步**：
-  - 新客户端连接成功后，服务端立即单播一次当前完整状态快照（`type: "state"`, `reason: "connect"`）。
-  - 任一客户端触发的状态变化（切歌、播放/暂停/停止、切换模式、音量/静音变更）以及播放进度都会广播给所有已连接客户端。
+  - 新客户端连接成功后，服务端立即单播当前完整播放状态快照（`type: "state"`, `reason: "connect"`）以及当前数据同步版本号（`type: "sync_meta"`, `data: { revision }`）。
+  - 任一客户端触发的播放状态变化、CD 状态变化、以及曲库/歌单/背景图变更都会以增量事件形式广播给所有已连接客户端。
+  - 客户端断线重连后收到 `sync_meta` 时，若 `revision` 与断线前记录不一致，可静默拉取一次最新列表兜底。
 - **请求关联（可选）**：客户端可在任意控制指令中携带 `requestId` 字符串，服务端执行成功后单播 `{ "type": "ack", "requestId": "...", "action": "..." }`，失败时单播带相同 `requestId` 的 `error` 消息。
 
 ### 7.2 客户端控制指令
@@ -474,6 +475,33 @@ curl -X PUT \
 ```
 
 ### 7.3 服务端推送消息
+
+#### `sync_meta`（v2.0.0 建连同步版本号）
+
+新客户端建立连接时紧随 `state` 单播下发，用于断线重连后判断是否需要兜底刷新：
+
+```json
+{
+  "type": "sync_meta",
+  "data": {
+    "revision": 1
+  }
+}
+```
+
+#### 实时数据同步增量事件（v2.0.0）
+
+所有 HTTP 写操作成功后，服务端会递增 `revision` 并向所有 `/ws` 及 `/ws/player` 客户端广播对应的增量事件：
+
+| `type` | 触发场景 | `data` 结构 |
+| --- | --- | --- |
+| `music_created` | 上传新歌曲 | `MusicInfo` |
+| `music_updated` | 修改歌曲元数据、上传/删除封面或歌词 | `MusicInfo` |
+| `music_deleted` | 删除歌曲（同时对受影响歌单广播 `playlist_updated`） | `{ "hash": string }` |
+| `playlist_created` | 创建歌单 | `PlaylistDetail` |
+| `playlist_updated` | 修改歌单信息、增删/重排曲目、或曲目删除/换封面级联变更 | `PlaylistDetail` |
+| `playlist_deleted` | 删除歌单 | `{ "id": string }` |
+| `background_created` | 上传新背景图（去重复用时不触发） | `BackgroundInfo` |
 
 #### `state`（完整状态快照）
 

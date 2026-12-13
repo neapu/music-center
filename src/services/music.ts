@@ -8,6 +8,7 @@ import { env } from "../config/env.js"
 import { HttpError } from "../errors.js"
 import { DbService, dbService } from "./db.js"
 import type { MusicInfo, MusicUpdateInput } from "./db.js"
+import { SyncEventBus, syncEventBus } from "./sync-events.js"
 
 const SHA256_RE = /^[a-f0-9]{64}$/i
 const EXT_RE = /^[a-z0-9]{1,16}$/i
@@ -46,15 +47,30 @@ export class MusicService {
     private readonly coverDir: string
     private readonly lyricsDir: string
     private readonly db: DbService
+    private readonly syncEvents: SyncEventBus
 
-    constructor(storagePath: string = env.storagePath, db: DbService = dbService) {
+    constructor(
+        storagePath: string = env.storagePath,
+        db: DbService = dbService,
+        syncEvents: SyncEventBus = syncEventBus
+    ) {
         this.musicDir = path.join(storagePath, "music")
         this.coverDir = path.join(storagePath, "cover")
         this.lyricsDir = path.join(storagePath, "lyrics")
         this.db = db
+        this.syncEvents = syncEvents
         fs.mkdirSync(this.musicDir, { recursive: true })
         fs.mkdirSync(this.coverDir, { recursive: true })
         fs.mkdirSync(this.lyricsDir, { recursive: true })
+    }
+
+    private notifyAffectedPlaylists(playlistIds: string[]): void {
+        for (const id of playlistIds) {
+            const detail = this.db.getPlaylist(id)
+            if (detail) {
+                this.syncEvents.emitPlaylistUpdated(detail)
+            }
+        }
     }
 
     getFilePath(hash: string, ext: string): string {
@@ -144,6 +160,7 @@ export class MusicService {
                 throw new HttpError(409, "Music already exists")
             }
 
+            this.syncEvents.emitMusicCreated(normalized)
             return normalized
         } catch (err) {
             if (!renamed) {
@@ -212,6 +229,8 @@ export class MusicService {
             await unlinkIfExists(this.getCoverPath(existing.cover))
         }
 
+        this.syncEvents.emitMusicUpdated(updated)
+        this.notifyAffectedPlaylists(this.db.listPlaylistIdsByMusicHash(hash))
         return updated
     }
 
@@ -231,6 +250,8 @@ export class MusicService {
             await unlinkIfExists(this.getCoverPath(existing.cover))
         }
 
+        this.syncEvents.emitMusicUpdated(updated)
+        this.notifyAffectedPlaylists(this.db.listPlaylistIdsByMusicHash(hash))
         return updated
     }
 
@@ -255,6 +276,7 @@ export class MusicService {
             await unlinkIfExists(this.getLyricsPath(existing.lrc))
         }
 
+        this.syncEvents.emitMusicUpdated(updated)
         return updated
     }
 
@@ -274,6 +296,7 @@ export class MusicService {
             await unlinkIfExists(this.getLyricsPath(existing.lrc))
         }
 
+        this.syncEvents.emitMusicUpdated(updated)
         return updated
     }
 
@@ -316,6 +339,7 @@ export class MusicService {
         if (!updated) {
             throw new HttpError(404, "Music not found")
         }
+        this.syncEvents.emitMusicUpdated(updated)
         return updated
     }
 
@@ -325,6 +349,8 @@ export class MusicService {
         if (!existing) {
             throw new HttpError(404, "Music not found")
         }
+
+        const affectedPlaylistIds = this.db.listPlaylistIdsByMusicHash(hash)
 
         this.db.removeMusic(hash)
         await unlinkIfExists(this.getFilePath(existing.hash, existing.ext))
@@ -336,6 +362,8 @@ export class MusicService {
             await unlinkIfExists(this.getLyricsPath(existing.lrc))
         }
 
+        this.syncEvents.emitMusicDeleted(hash)
+        this.notifyAffectedPlaylists(affectedPlaylistIds)
         return hash
     }
 }

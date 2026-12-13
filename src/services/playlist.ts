@@ -7,6 +7,7 @@ import type {
     PlaylistUpdateInput,
 } from "./db.js"
 import { normalizeHash } from "./music.js"
+import { SyncEventBus, syncEventBus } from "./sync-events.js"
 
 function validatePlaylistId(raw: string): string {
     const id = raw.trim()
@@ -42,9 +43,11 @@ function normalizeDescription(raw: unknown): string | null | undefined {
 
 export class PlaylistService {
     private readonly db: DbService
+    private readonly syncEvents: SyncEventBus
 
-    constructor(db: DbService = dbService) {
+    constructor(db: DbService = dbService, syncEvents: SyncEventBus = syncEventBus) {
         this.db = db
+        this.syncEvents = syncEvents
     }
 
     listPlaylists(): PlaylistSummary[] {
@@ -64,7 +67,9 @@ export class PlaylistService {
         const name = validatePlaylistName(nameRaw)
         const description = normalizeDescription(descriptionRaw)
         const id = crypto.randomUUID()
-        return this.db.createPlaylist(id, name, description ?? undefined)
+        const created = this.db.createPlaylist(id, name, description ?? undefined)
+        this.syncEvents.emitPlaylistCreated(created)
+        return created
     }
 
     updatePlaylist(
@@ -84,6 +89,7 @@ export class PlaylistService {
         if (!updated) {
             throw new HttpError(404, `Playlist not found: ${id}`)
         }
+        this.syncEvents.emitPlaylistUpdated(updated)
         return updated
     }
 
@@ -93,6 +99,7 @@ export class PlaylistService {
         if (!deleted) {
             throw new HttpError(404, `Playlist not found: ${id}`)
         }
+        this.syncEvents.emitPlaylistDeleted(id)
         return id
     }
 
@@ -130,6 +137,7 @@ export class PlaylistService {
         if (!updated) {
             throw new HttpError(404, `Playlist not found: ${id}`)
         }
+        this.syncEvents.emitPlaylistUpdated(updated)
         return updated
     }
 
@@ -140,6 +148,7 @@ export class PlaylistService {
         if (!updated) {
             throw new HttpError(404, `Playlist not found: ${id}`)
         }
+        this.syncEvents.emitPlaylistUpdated(updated)
         return updated
     }
 
@@ -161,6 +170,7 @@ export class PlaylistService {
         if (!updated) {
             throw new HttpError(404, `Playlist not found: ${id}`)
         }
+        this.syncEvents.emitPlaylistUpdated(updated)
         return updated
     }
 }
